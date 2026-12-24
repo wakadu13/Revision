@@ -22,7 +22,8 @@
   const COURS = /\.(pdf|tex|latex)$/i;
 
   const NOTE = /\.(md|markdown|tex|latex)$/i;
-  const ATTACHMENT = /\.(png|jpe?g|gif|svg|webp|bmp|avif|pdf|mp3|wav|ogg|m4a|flac|webm|3gp|mp4|ogv|mov|mkv)$/i;
+  // Mêmes extensions que ATTACHMENT_EXTS (wiki/uploads.py), notebooks et leurs fichiers compris.
+  const ATTACHMENT = /\.(png|jpe?g|gif|svg|webp|bmp|avif|pdf|mp3|wav|ogg|m4a|flac|webm|3gp|mp4|ogv|mov|mkv|ipynb|hpp|h|hh|cpp|cc|cxx|txt|csv|json|dat)$/i;
   const BATCH_FILES = 20;
   const BATCH_BYTES = 40 * 1024 * 1024;
   const TOO_BIG = "trop volumineux pour passer par le réseau (100 Mo au plus par envoi avec Cloudflare).";

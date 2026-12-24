@@ -1,0 +1,89 @@
+{% extends "wiki/base.html" %}
+{% load static %}
+{% block title %}Atelier C++{% endblock %}
+{% block content %}
+<article class="note atelier-accueil">
+  <h1 class="note-title">Atelier C++</h1>
+  <p class="muted">Les notebooks Jupyter (<code>.ipynb</code>) du coffre, à faire ici même : chaque cellule de code est un
+    programme C++ que le serveur compile et exécute{% if not peut_executer %} (ton compte peut lire et écrire ses
+    réponses, mais pas encore les exécuter){% endif %}. Tes réponses et ta progression sont gardées pour ton compte ;
+    le notebook du coffre n'est jamais modifié.</p>
+
+  {% if not service.disponible %}
+  <div class="callout" data-callout="info"><div class="callout-title">{{ service.raison }}</div></div>
+  {% elif est_admin and service.avertissement %}
+  <div class="callout" data-callout="warning"><div class="callout-title">{{ service.avertissement }}</div></div>
+  {% endif %}
+
+  {% if total %}
+  <section class="atelier-score">
+    <div><b>{{ reussis }}</b> / {{ total }} exercices réussis</div>
+    <progress class="atelier-jauge" max="{{ total }}" value="{{ reussis }}" aria-label="{{ reussis }} exercices réussis sur {{ total }}"></progress>
+    <p class="atelier-legende">
+      <span><span class="atelier-case ok" aria-hidden="true">✓</span> {{ reussis }} réussi{{ reussis|pluralize }}</span>
+      <span><span class="atelier-case revoir" aria-hidden="true">↻</span> {{ revoir }} à revoir</span>
+      <span><span class="atelier-case" aria-hidden="true"></span> {{ reste }} pas encore fait{{ reste|pluralize }}</span>
+    </p>
+  </section>
+  {% endif %}
+  <p class="atelier-suite">
+    <a class="button primary" href="#" data-atelier-reprendre hidden>Reprendre : <span data-titre></span></a>
+    {% if suivant %}<a class="button" href="{{ suivant.url }}">Prochain : {{ suivant.titre }}</a>{% endif %}
+  </p>
+
+  {% if a_refaire %}
+  <details class="atelier-refaire" open>
+    <summary>À refaire ({{ a_refaire|length }})</summary>
+    <ul>
+      {% for e in a_refaire %}<li><a href="{{ e.url }}">{{ e.titre }}</a> <span class="muted">· {{ e.cahier }}</span></li>{% endfor %}
+    </ul>
+  </details>
+  {% endif %}
+
+  {% for dossier, fiches in groupes %}
+  <section class="atelier-dossier">
+    <h2>{{ dossier|default:"Racine du coffre" }}</h2>
+    <div class="atelier-grille">
+      {% for f in fiches %}
+      <article class="atelier-fiche">
+        <a class="atelier-fiche-titre" href="{{ f.url }}">{{ f.titre }}</a>
+        {% if f.erreur %}
+        <p class="muted">{{ f.erreur }}</p>
+        {% else %}
+        {% if f.exercices %}
+        <div class="atelier-cases">
+          {% for e in f.exercices %}<a class="atelier-case{% if e.etat == 'réussi' %} ok{% elif e.etat == 'à revoir' %} revoir{% endif %}" href="{{ e.url }}" title="{{ e.titre }} : {{ e.etat|default:'pas encore fait' }}" aria-label="{{ e.titre }} : {{ e.etat|default:'pas encore fait' }}">{% if e.etat == 'réussi' %}✓{% elif e.etat == 'à revoir' %}↻{% endif %}</a>{% endfor %}
+        </div>
+        {% endif %}
+        <p class="atelier-fiche-bas"><span class="atelier-langage{% if f.mode == 'lecture' %} lecture{% endif %}">{{ f.langage }}</span>
+          {% if f.exercices %}<span class="muted">{{ f.reussis }} / {{ f.exercices|length }}</span>{% endif %}</p>
+        {% endif %}
+      </article>
+      {% endfor %}
+    </div>
+  </section>
+  {% empty %}
+  <div class="callout" data-callout="tip"><div class="callout-title">Aucun notebook dans le coffre pour l'instant.</div>
+    <div class="callout-content"><p>Dépose un dossier de notebooks (<code>.ipynb</code>, avec leurs en-têtes <code>.hpp</code>,
+      leurs images et le <code>corriges.json</code> des exercices) par la page
+      {% if can_edit %}<a href="{% url 'wiki:import' %}">Importer</a>{% else %}Importer (admins){% endif %}
+      ou directement dans le dossier du coffre.</p></div></div>
+  {% endfor %}
+
+  {% if dossiers_tutoriel %}
+  <details class="atelier-import">
+    <summary>Reprendre une progression du tutoriel (progression.json)</summary>
+    <form method="post" action="{% url 'wiki:atelier_importer' %}" enctype="multipart/form-data" class="form">{% csrf_token %}
+      <p class="muted">Le fichier <code>progression.json</code> écrit par le noyau Jupyter du tutoriel : envoie-le, ou laisse
+        vide pour reprendre celui qui est dans le dossier du coffre. Une réussite n'est jamais effacée.</p>
+      <label>Dossier des notebooks
+        <select name="dossier">{% for d in dossiers_tutoriel %}<option value="{{ d }}">{{ d|default:"Racine du coffre" }}</option>{% endfor %}</select>
+      </label>
+      <label>Fichier (facultatif) <input type="file" name="fichier" accept=".json,application/json"></label>
+      <button type="submit" class="button">Reprendre la progression</button>
+    </form>
+  </details>
+  {% endif %}
+</article>
+<script src="{% static 'wiki/atelier.js' %}" defer></script>
+{% endblock %}

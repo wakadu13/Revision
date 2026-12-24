@@ -534,3 +534,45 @@ class CorrectionCopie(models.Model):
 
     def __str__(self):
         return f"{self.player} · {self.cree_le:%d/%m/%Y %H:%M}"
+
+
+class ReponseCellule(models.Model):
+    """Ce qu'un compte a écrit dans une cellule d'un notebook du coffre (atelier C++),
+    et la dernière sortie de son programme. Le notebook du coffre n'est jamais
+    modifié : chaque compte travaille sur sa copie (wiki/cahiers.py)."""
+
+    player = models.CharField(max_length=150)
+    cahier = models.CharField(max_length=500)  # chemin du .ipynb dans le coffre
+    cellule = models.CharField(max_length=100)  # identifiant de la cellule dans le notebook
+    source = models.TextField()
+    # Événements affichés sous la cellule (wiki/cahiers.py) ; None : ceux du notebook.
+    sorties = models.JSONField(null=True, blank=True)
+    modifie_le = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        unique_together = ("player", "cahier", "cellule")
+        indexes = [models.Index(fields=["player", "cahier"])]
+        permissions = [("executer_cpp", "Peut compiler et exécuter du C++ dans l'atelier")]
+
+    def __str__(self):
+        return f"{self.player} · {self.cahier} · {self.cellule}"
+
+
+class ExerciceAtelier(models.Model):
+    """Résultat d'un exercice d'un notebook pour un compte : réussi ou à revoir."""
+
+    REUSSI, REVOIR = "réussi", "à revoir"
+
+    player = models.CharField(max_length=150)
+    cahier = models.CharField(max_length=500)
+    exercice = models.CharField(max_length=100)  # numéro (« 1.3 ») ou identifiant de cellule
+    etat = models.CharField(max_length=20, default=REVOIR)
+    essais = models.PositiveIntegerField(default=0)
+    modifie_le = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        unique_together = ("player", "cahier", "exercice")
+        indexes = [models.Index(fields=["player", "cahier"])]
+
+    def __str__(self):
+        return f"{self.player} · {self.cahier} · {self.exercice} : {self.etat}"

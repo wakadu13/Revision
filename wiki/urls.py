@@ -1,6 +1,6 @@
 from django.urls import path
 
-from . import (claude_views, copie_views, explorer_views, hors_ligne_views, langues_views, masque_views, pdf_views,
+from . import (atelier_vues, claude_views, copie_views, explorer_views, hors_ligne_views, langues_views, masque_views, pdf_views,
                pwa_views, qcm_gestion_views, quiz_views, views)
 
 app_name = "wiki"
@@ -10,6 +10,18 @@ urlpatterns = [
     path("wiki/<path:path>", views.page, name="page"),
     path("fichiers/<path:path>", pdf_views.file, name="file"),
     path("pdf/<path:path>", pdf_views.pdf, name="pdf"),
+    path("cahier/<path:path>", atelier_vues.cahier, name="cahier"),
+    path("cahier-telecharger/<path:path>", atelier_vues.telecharger, name="cahier_telecharger"),
+    path("atelier/", atelier_vues.accueil, name="atelier"),
+    path("atelier/importer-progression/", atelier_vues.importer_progression, name="atelier_importer"),
+    path("atelier/fichiers/<path:path>", atelier_vues.fichiers, name="atelier_fichiers"),
+    path("atelier/vider/<path:path>", atelier_vues.vider, name="atelier_vider"),
+    path("atelier/api/cellule/", atelier_vues.api_cellule, name="atelier_cellule"),
+    path("atelier/api/executer/", atelier_vues.api_executer, name="atelier_executer"),
+    path("atelier/api/noter/", atelier_vues.api_noter, name="atelier_noter"),
+    path("atelier/api/execution/<str:identifiant>/", atelier_vues.api_execution, name="atelier_execution"),
+    path("atelier/api/execution/<str:identifiant>/saisie/", atelier_vues.api_saisie, name="atelier_saisie"),
+    path("atelier/api/execution/<str:identifiant>/arreter/", atelier_vues.api_arreter, name="atelier_arreter"),
     path("tags/", views.tags, name="tags"),
     path("tags/<path:tag>", views.tag, name="tag"),
     path("sommaire/", views.sommaire, name="sommaire"),

@@ -138,7 +138,7 @@ def edit(request, path):
         "version": version,
         "error": error,
         "link_choices": vault.link_choices(),
-        "attachment_choices": vault.attachment_choices(uploads.ATTACHMENT_EXTS),
+        "attachment_choices": vault.attachment_choices(uploads.INTEGRABLES),
         "tag_choices": [t for t, _ in vault.all_tags()],
         "preview_url": reverse("wiki:preview", args=[key]),
         "import_url": reverse("wiki:import"),
@@ -257,7 +257,7 @@ def import_files(request):
     if lances:
         messages.info(request, f"{lances} cours en cours de transformation par Claude.")
         return redirect("wiki:transformations")
-    if len(done) == 1 and done[0].url and (done[0].is_note or done[0].path.lower().endswith(".pdf")):
+    if len(done) == 1 and done[0].url and (done[0].is_note or done[0].path.lower().endswith((".pdf", ".ipynb"))):
         return redirect(done[0].url)
     return redirect("wiki:import")
 
@@ -276,6 +276,8 @@ def palette(request):
              for n in vault.notes.values()]
     pages += [{"t": a.path.stem, "s": "PDF" + (f" · {a.path.parent}" if a.path.parent.parts else ""), "u": a.view_url}
               for a in vault.attachments.values() if a.suffix == ".pdf"]
+    pages += [{"t": a.path.stem, "s": "Notebook" + (f" · {a.path.parent}" if a.path.parent.parts else ""), "u": a.view_url}
+              for a in vault.attachments.values() if a.suffix == ".ipynb"]
     pages.sort(key=lambda x: x["t"].lower())
     jouer = reverse("wiki:quiz_play")
     qcm = [{"t": s.titre, "s": s.categorie, "u": f"{jouer}?set={quote(s.id)}&mode=all"} for s in library.sorted_sets()]
@@ -293,6 +295,7 @@ def palette(request):
         {"t": "Mon espace (QCM personnels)", "u": reverse("wiki:quiz_perso")},
         {"t": "Cartes à image masquée (schéma)", "u": reverse("wiki:quiz_masque")},
         {"t": "QCM", "u": reverse("wiki:quiz_index")},
+        {"t": "Atelier C++ (notebooks)", "u": reverse("wiki:atelier")},
         {"t": "Révision intelligente (QCM)", "u": f"{jouer}?revision=1"},
         {"t": "Statistiques des QCM", "u": reverse("wiki:quiz_stats")},
         {"t": "Planning des révisions", "u": reverse("wiki:quiz_plan")},

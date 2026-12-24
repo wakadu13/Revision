@@ -1,5 +1,6 @@
 // Bibliothèques de l'éditeur de pages (CodeMirror 6), exposées dans la variable
-// globale « CM » et utilisées par wiki/static/wiki/editor.js.
+// globale « CM » et utilisées par wiki/static/wiki/editor.js (pages) et
+// wiki/static/wiki/atelier.js (cellules de code des notebooks).
 //
 // Après une modification de ce fichier ou une mise à jour des paquets :
 //   cd bibliotheques && npm ci && npm run build
@@ -30,12 +31,13 @@ export {
 } from "@codemirror/state";
 export {
   EditorView, ViewPlugin, Decoration, WidgetType, keymap, drawSelection, dropCursor, placeholder,
+  lineNumbers, highlightActiveLine, highlightActiveLineGutter,
 } from "@codemirror/view";
 export {
-  history, historyKeymap, defaultKeymap, indentWithTab, undo, redo,
+  history, historyKeymap, defaultKeymap, indentWithTab, undo, redo, toggleComment, insertTab,
 } from "@codemirror/commands";
 export {
-  syntaxTree, syntaxHighlighting, HighlightStyle, indentOnInput,
+  syntaxTree, syntaxHighlighting, HighlightStyle, indentOnInput, bracketMatching, indentUnit,
 } from "@codemirror/language";
 export { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 export {

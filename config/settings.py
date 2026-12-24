@@ -219,6 +219,27 @@ WIKI_INDEX_PDF_FIL = not (len(sys.argv) > 1 and sys.argv[1] == 'test')
 # d'exécution du serveur (False : seulement à la demande, pour les tests).
 WIKI_CLAUDE_FIL = True
 
+# Atelier C++ (wiki/atelier.py) : les notebooks .ipynb du coffre deviennent des pages
+# où l'on écrit, compile et exécute ses exercices C++. Le compilateur (clang++ ou g++)
+# doit être installé sur le serveur ; voir README, « Atelier C++ ».
+# WIKI_CPP=0 désactive l'exécution (les notebooks restent lisibles).
+WIKI_CPP = env_bool('WIKI_CPP', True)
+WIKI_CPP_COMPILATEUR = os.environ.get('WIKI_CPP_COMPILATEUR', '')  # clang++, g++ ou chemin
+# Qui peut exécuter du code : les admins et les comptes autorisés sur /utilisateurs/ ;
+# WIKI_CPP_POUR_TOUS=1 : tous les comptes.
+WIKI_CPP_POUR_TOUS = env_bool('WIKI_CPP_POUR_TOUS', False)
+WIKI_CPP_SIMULTANES = int(os.environ.get('WIKI_CPP_SIMULTANES', '2'))  # programmes en même temps
+WIKI_CPP_MEMOIRE = int(os.environ.get('WIKI_CPP_MEMOIRE', '1024'))  # Mo par programme
+WIKI_CPP_TEMPS_MAX = int(os.environ.get('WIKI_CPP_TEMPS_MAX', '60'))  # s de calcul au plus (//@ temps)
+WIKI_CPP_QUOTA = int(os.environ.get('WIKI_CPP_QUOTA', '200'))  # Mo de fichiers créés par compte et dossier
+# Serveur lancé en root (Docker) : les programmes tournent sous les comptes sans droits
+# WIKI_CPP_UID, WIKI_CPP_UID + 1... (un par programme simultané).
+WIKI_CPP_UID = int(os.environ.get('WIKI_CPP_UID', '61000'))
+WIKI_CPP_BWRAP = os.environ.get('WIKI_CPP_BWRAP', 'auto')  # auto, 1 ou 0 : bac à sable bubblewrap
+WIKI_CPP_DOSSIER = Path(os.environ.get('WIKI_CPP_DOSSIER', DATA_DIR / 'atelier'))
+# En-tête précompilé construit en arrière-plan (fragments 3 à 4 fois plus rapides).
+WIKI_CPP_PRECOMPILE = env_bool('WIKI_CPP_PRECOMPILE', True)
+
 # Comptes et sessions
 # Rôles : « admin » (is_staff) modifie le wiki et gère les comptes ;
 # « utilisateur » lit le wiki et fait les QCM avec sa propre progression.

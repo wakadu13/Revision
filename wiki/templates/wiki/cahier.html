@@ -1,0 +1,74 @@
+{% extends "wiki/base.html" %}
+{% load static %}
+{% block title %}{% if cahier %}{{ cahier.titre }}{% else %}Notebook{% endif %}{% endblock %}
+{% block body_class %}lecture{% if not menu_epingle %} menu-cache{% endif %} page-cahier{% endblock %}
+{% block content %}
+{% if erreur %}
+<article class="note">
+  <h1 class="note-title">Notebook illisible</h1>
+  <p>{{ chemin }} : {{ erreur }}</p>
+  <p><a href="{% url 'wiki:atelier' %}">← Retour à l'atelier</a></p>
+</article>
+{% else %}
+<div class="cahier" data-cahier>
+  {% csrf_token %}
+  <nav class="cahier-plan" aria-label="Étapes du notebook" data-cahier-plan>
+    <p class="cahier-chemin"><a href="{% url 'wiki:atelier' %}">Atelier C++</a> · {{ cahier.chemin }}</p>
+    <h1 class="cahier-titre">{{ cahier.titre }}</h1>
+  </nav>
+  <div class="cahier-etape">
+    {% if donnees.raison %}<div class="callout" data-callout="info"><div class="callout-title">{{ donnees.raison }}</div></div>{% endif %}
+    {% if cahier.mode == "interprete" %}
+    <div class="callout" data-callout="warning"><div class="callout-title">Ce notebook a été écrit pour un noyau qui garde les variables d'une cellule à l'autre (xeus-cpp).</div>
+      <div class="callout-content"><p>Ici, chaque cellule est un programme à part : une cellule sans <code>main()</code> est exécutée comme le corps d'un <code>main()</code>, mais elle ne voit pas les variables des cellules précédentes.</p></div></div>
+    {% endif %}
+    {% if avertissement %}<div class="callout" data-callout="warning"><div class="callout-title">{{ avertissement }}</div></div>{% endif %}
+    <div data-cahier-etape><p class="muted">Chargement du notebook…</p></div>
+    <noscript><p>Cette page a besoin de JavaScript pour afficher et exécuter les cellules.</p></noscript>
+    <p class="atelier-avis" role="alert" data-cahier-avis hidden></p>
+  </div>
+</div>
+{{ donnees|json_script:"cahier-donnees" }}
+<script src="{% static 'wiki/vendor/codemirror.min.js' %}" defer></script>
+<script src="{% static 'wiki/atelier.js' %}" defer></script>
+{% endif %}
+{% endblock %}
+{% block aside %}
+{% if cahier %}
+<section class="panel">
+  <h2>Notebook</h2>
+  <ul>
+    <li><a href="{{ telecharger }}" download>⤓ Télécharger avec mes réponses (.ipynb)</a></li>
+    <li><a href="{% url 'wiki:file' cahier.chemin %}" download>⤓ Notebook d'origine</a></li>
+    <li><a href="{% url 'wiki:atelier' %}">↩ Tous les notebooks</a></li>
+  </ul>
+</section>
+{% if cahier.executable %}
+<section class="panel" data-atelier-fichiers>
+  <h2>Fichiers créés</h2>
+  <ul class="atelier-fichiers"{% if not fichiers %} hidden{% endif %}>
+    {% for nom, taille in fichiers %}
+    <li><a href="{% url 'wiki:atelier_fichiers' cahier.chemin %}?f={{ nom|urlencode }}" download>{{ nom }}</a> <span class="muted">{{ taille|filesizeformat }}</span></li>
+    {% endfor %}
+  </ul>
+  <form method="post" action="{% url 'wiki:atelier_vider' cahier.chemin %}" data-confirm="Supprimer tous les fichiers créés par tes programmes pour ce dossier ?"{% if not fichiers %} hidden{% endif %}>{% csrf_token %}
+    <input type="hidden" name="etape" value="" data-etape>
+    <button type="submit" class="button small danger">Vider fichiers_crees</button>
+  </form>
+  <p class="muted"{% if fichiers %} hidden{% endif %}>Les fichiers que tes programmes écrivent (dossier <code>fichiers_crees</code>) apparaîtront ici.</p>
+</section>
+<section class="panel">
+  <h2>Directives</h2>
+  <ul class="memo atelier-memo">
+    <li><code>//@ entree 7 2</code> : texte envoyé à <code>std::cin</code></li>
+    <li><code>//@ memoire</code> : AddressSanitizer et UBSan</li>
+    <li><code>//@ temps 30</code> : plus de temps de calcul</li>
+    <li><code>//@ options -O2</code>, <code>//@ arguments a b</code></li>
+    <li><code>//@ fichier outil.hpp</code> : la suite va dans ce fichier</li>
+    <li><code>//@ bibliotheque opencv</code> (ou sqlite, qt)</li>
+    <li><kbd>Maj</kbd>+<kbd>Entrée</kbd> : exécuter la cellule</li>
+  </ul>
+</section>
+{% endif %}
+{% endif %}
+{% endblock %}

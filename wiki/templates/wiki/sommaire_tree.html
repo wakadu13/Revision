@@ -11,6 +11,6 @@
   <li class="sommaire-note"><a href="{{ n.url }}">{{ n.title }}</a></li>
   {% endfor %}
   {% for f in node.files %}
-  <li class="sommaire-note"><a href="{{ f.view_url }}">{{ f.path.stem }}</a><span class="file-badge">PDF</span></li>
+  <li class="sommaire-note"><a href="{{ f.view_url }}">{{ f.path.stem }}</a><span class="file-badge">{{ f.badge }}</span></li>
   {% endfor %}
 </ul>
