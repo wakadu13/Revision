@@ -16,7 +16,8 @@ val webGenere = layout.buildDirectory.dir("generated/web")
 
 android {
     namespace = "fr.projetpluri.qcm"
-    compileSdk = 35
+    // 37 : exigé par androidx.core 1.20. Le comportement de l'appli suit targetSdk, qui reste 35.
+    compileSdk = 37
 
     defaultConfig {
         applicationId = "fr.projetpluri.qcm"
@@ -47,7 +48,8 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    sourceSets["main"].assets.srcDir(webGenere)
+    // Fichiers web copiés par preparerWeb (AGP 9 n'accepte plus un Provider ici).
+    sourceSets["main"].assets.directories.add(webGenere.get().asFile.path)
 
     lint {
         checkReleaseBuilds = false
@@ -62,7 +64,7 @@ dependencies {
 
 // Le moteur des QCM est celui du wiki (wiki/static/wiki/) : copié à chaque build,
 // avec KaTeX (paquet npm, même version que le CDN du site) pour les formules hors ligne.
-val telechargerKatex by tasks.registering {
+val telechargerKatex = tasks.register("telechargerKatex") {
     val archive = layout.buildDirectory.file("katex-$katexVersion.tgz")
     outputs.file(archive)
     doLast {
@@ -76,7 +78,7 @@ val telechargerKatex by tasks.registering {
     }
 }
 
-val preparerWeb by tasks.registering(Sync::class) {
+val preparerWeb = tasks.register<Sync>("preparerWeb") {
     dependsOn(telechargerKatex)
     into(webGenere)
     from(rootProject.file("../wiki/static/wiki")) {
