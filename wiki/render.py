@@ -330,7 +330,8 @@ class Renderer:
         target = self.vault.resolve(unquote(path), self.note)
         if target is None:
             return m.group(0)
-        new = target.url
+        # Un notebook s'ouvre dans l'atelier C++ (une page à lui), pas en téléchargement.
+        new = target.view_url if isinstance(target, Attachment) and target.suffix == ".ipynb" else target.url
         if fragment and isinstance(target, Note):
             new += "#" + heading_anchor(fragment)
         return m.group(1) + escape(new) + m.group(3)

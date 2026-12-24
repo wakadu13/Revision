@@ -583,6 +583,96 @@ dans la barre latérale ou sur `/qcm/`.
   être connecté pour faire les QCM). Après un `git pull` qui ajoute
   le module, lancer `uv run python manage.py migrate`.
 
+## Atelier C++ (notebooks Jupyter)
+
+Les notebooks Jupyter (`.ipynb`) du coffre se font **directement dans le wiki** :
+chaque cellule de code est un programme C++ que le serveur compile et exécute,
+comme le noyau « C++20 (programmes) » de JupyterLab. Menu **Atelier C++**
+(`/atelier/`) : tous les notebooks du coffre par dossier, la progression des
+exercices (réussis, à revoir), « Reprendre » là où on s'était arrêté et le
+prochain exercice. Un lien vers un `.ipynb` depuis une note (`[[01-les-bases.ipynb]]`)
+ou depuis l'arborescence ouvre la page du notebook (`/cahier/<chemin>`).
+
+- **Déposer les notebooks** : par la page Importer (admins) ou directement dans
+  le coffre, avec ce qui va autour : en-têtes `.hpp` (`#include "utilitaires.hpp"`),
+  images, fichiers de données, `corriges.json` des exercices vérifiés, et
+  éventuellement `progression.json` du tutoriel. Le notebook du coffre n'est
+  jamais modifié : chaque compte a **ses** réponses et **sa** progression.
+- **Page d'un notebook** : une leçon ou un exercice par écran, plan à gauche
+  (tutoriel : les leçons, puis les exercices avec leur case ✓/↻). Éditeur de
+  code avec numéros de ligne, coloration, parenthèses, <kbd>Maj</kbd>+<kbd>Entrée</kbd>
+  pour exécuter, <kbd>Ctrl</kbd>+<kbd>/</kbd> pour commenter. La sortie arrive
+  au fil de l'exécution ; quand le programme attend `std::cin`, une ligne de
+  saisie s'allume (<kbd>Entrée</kbd> envoie la ligne, <kbd>Ctrl</kbd>+<kbd>D</kbd>
+  ferme l'entrée), « ■ Arrêter » coupe le programme. Les erreurs de compilation
+  surlignent la ligne fautive, avec un indice pour les erreurs courantes. Le code
+  et la dernière sortie de chaque cellule sont gardés pour le compte ; « ↺ Revenir
+  au notebook » rend la version d'origine. Les cellules « ✍️ Ma réponse » se
+  remplissent dans la page (Markdown).
+- **Exercices vérifiés** (`//@ verifier 1.3`) : « ✓ Vérifier » lance le
+  programme sur les entrées de `corriges.json` et compare sa sortie à celle de la
+  correction (« identique », « mêmes valeurs, présentation différente » ou
+  différence ligne par ligne) ; la réussite est notée. « ▶ Essayer avec mes
+  saisies » le lance sans vérification. Les autres exercices se notent avec « ✓ Je
+  l'ai réussi » / « ↻ À revoir » sous l'exercice (ou `//@ fait 1.2`, `//@ refaire 1.2`).
+  « Reprendre une progression du tutoriel » (page de l'atelier) relit un
+  `progression.json` du noyau Jupyter, sans jamais effacer une réussite.
+- **Directives** (en tête de cellule, comme dans JupyterLab) : `//@ entree 7 2`
+  (texte envoyé à `std::cin`), `//@ temps 30`, `//@ memoire` (AddressSanitizer et
+  UBSan), `//@ options -O2`, `//@ arguments a b`, `//@ fichier outil.hpp` (la suite
+  de la cellule va dans ce fichier), `//@ bibliotheque opencv` (ou `sqlite`, `qt`).
+  Une cellule sans `main()` est un fragment, mis dans un `main()` avec les
+  en-têtes courants.
+- **Fichiers créés** : un programme lit et écrit dans un dossier propre au compte
+  et au notebook (`fichiers_crees`), d'où il voit aussi le dossier du notebook
+  (`../images/…`). Les images `.png`/`.jpg` qu'il écrit s'affichent sous la
+  cellule ; les fichiers se téléchargent depuis le panneau de droite, « Vider »
+  les efface. « Télécharger avec mes réponses » rend un `.ipynb` avec son code et
+  ses sorties, à rouvrir dans JupyterLab.
+- **Qui exécute** : les admins, et les comptes à qui un admin a donné le droit
+  (« Autoriser le C++ » sur `/utilisateurs/`) ; les autres lisent les notebooks,
+  écrivent leurs réponses et notent leur progression. `WIKI_CPP_POUR_TOUS=1`
+  donne le droit à tous les comptes.
+
+**Installer les compilateurs sur le serveur** (dans l'image Docker du service
+`web`, ou sur la machine) : `clang` ou `g++` suffisent ; pour les TD et les
+chapitres qui s'en servent, ajouter `pkg-config`, `libopencv-dev`,
+`libsqlite3-dev` et `qt6-base-dev`, et de préférence `bubblewrap` (bac à sable).
+Debian/Ubuntu (Raspberry Pi OS compris) :
+
+```bash
+apt-get install -y clang g++ pkg-config libopencv-dev libsqlite3-dev qt6-base-dev bubblewrap
+```
+
+Sans compilateur, l'atelier reste lisible et l'explique sur ses pages. Après la
+mise à jour : `migrate` (nouvelles tables des réponses et de la progression).
+
+**Sécurité des programmes** : le code envoyé est du vrai C++ exécuté par le
+serveur, d'où le droit réservé par défaut aux admins. Chaque programme tourne
+avec des limites (temps de calcul, mémoire, taille des fichiers, nombre de
+processus, sortie), sans variables d'environnement du serveur, et il est arrêté
+avec tout ce qu'il a lancé à la fin. Quand le serveur tourne en **root** (cas
+habituel d'un conteneur Docker), chaque programme tourne sous un compte à part
+(`WIKI_CPP_UID` et suivants, un par place d'exécution) qui ne peut lire ni la
+base, ni la clé secrète, ni les fichiers des autres comptes ; avec
+`bubblewrap`, il ne voit pas non plus le dossier du projet et des données. Sans
+root ni `bubblewrap`, les programmes tournent sous le compte du serveur : les
+pages de l'atelier le signalent aux admins, et le droit ne doit alors être donné
+qu'à des comptes de confiance.
+
+| Variable | Rôle | Défaut |
+|---|---|---|
+| `WIKI_CPP` | atelier C++ activé | `1` |
+| `WIKI_CPP_COMPILATEUR` | compilateur à utiliser (sinon `clang++`, puis `g++`) | vide |
+| `WIKI_CPP_POUR_TOUS` | tous les comptes peuvent exécuter du C++ | `0` |
+| `WIKI_CPP_SIMULTANES` | programmes compilés ou exécutés en même temps (les suivants attendent) | `2` |
+| `WIKI_CPP_MEMOIRE` | mémoire d'un programme, en Mo | `1024` |
+| `WIKI_CPP_TEMPS_MAX` | plafond de `//@ temps`, en secondes de calcul | `60` |
+| `WIKI_CPP_QUOTA` | taille maximale des `fichiers_crees` d'un compte pour un notebook, en Mo | `200` |
+| `WIKI_CPP_UID` | premier compte système des programmes (serveur en root) | `61000` |
+| `WIKI_CPP_BWRAP` | bac à sable `bubblewrap` : `auto`, `1` ou `0` | `auto` |
+| `WIKI_CPP_DOSSIER` | dossier des espaces de travail des comptes | `atelier/` du dossier de données |
+
 ## Application Android (téléphone, tablette)
 
 L'APK **ProjetPluri** ([releases](https://github.com/wakadu13/Revision/releases),
@@ -607,7 +697,7 @@ avec l'adresse du réseau local (HTTP, ou HTTPS avec Caddy). Détails :
 | Rôle | Peut… |
 |---|---|
 | visiteur (non connecté) | rien : seulement la page de connexion |
-| **utilisateur** | lire le wiki, faire les QCM avec sa propre progression |
+| **utilisateur** | lire le wiki, faire les QCM avec sa propre progression, faire les notebooks de l'atelier C++ (les exécuter : sur autorisation d'un admin) |
 | **admin** | tout ce qui précède + créer/modifier des pages, gérer les comptes, `/admin/` |
 
 - Créer le premier admin : `uv run python manage.py createsuperuser`.
@@ -664,7 +754,10 @@ Mesures en place :
   téléchargés, jamais exécutés.
 - **Fichiers** : impossible de lire ou d'écrire hors du coffre (`..`, liens
   symboliques, chemins absolus). L'import n'accepte que des notes `.md` (texte
-  UTF-8) et des médias (images, PDF, audio, vidéo), jamais dans `.obsidian`.
+  UTF-8), des médias (images, PDF, audio, vidéo) et les fichiers des notebooks
+  (`.ipynb`, en-têtes C++, données texte), jamais dans `.obsidian`.
+- **Atelier C++** : exécution réservée aux admins et aux comptes autorisés,
+  programmes limités et isolés (voir « Atelier C++ »).
 - **CSRF, clickjacking, HTTPS** : jetons CSRF, `X-Frame-Options: DENY`, HTTPS
   forcé + HSTS 1 an, cookies `Secure`/`HttpOnly`/`SameSite` en production.
 - **Secrets hors de Git** : la clé secrète vient de `DJANGO_SECRET_KEY`, sinon
@@ -750,6 +843,10 @@ en-têtes) sont dans [`core/tests.py`](core/tests.py) :
 - `/qcm/generer/` : QCM et paquets de vocabulaire générés par Claude (admins, POST)
 - `/qcm/importer-vocabulaire/` : paquet de vocabulaire d'après une liste ou un export (admins, POST)
 - `/qcm/mon-espace/` : espace personnel (sets et listes de mots de chaque compte, visibles de lui seul)
+- `/atelier/` : atelier C++ (notebooks du coffre, progression) ; `/cahier/<chemin>` : un notebook ;
+  `/cahier-telecharger/<chemin>` : le notebook avec mes réponses ; `/atelier/api/…` : enregistrement,
+  exécution (`executer/`, `execution/<id>/`, `…/saisie/`, `…/arreter/`), progression (`noter/`) ;
+  `/atelier/fichiers/<chemin>?f=…` et `/atelier/vider/<chemin>` : fichiers créés par les programmes
 - `/pdf/<chemin>` : lecteur de PDF (`?integre=1` : version intégrée dans les notes)
 - `/sommaire/` : sommaire de toutes les notes
 - `/tags/` et `/tags/<tag>` : les tags
@@ -793,7 +890,8 @@ uv run python manage.py test
 ```
 
 Les tests du wiki sont rangés par thème dans `wiki/tests/` (`test_pages`,
-`test_fichiers`, `test_qcm`, `test_langues`, `test_claude`, `test_appli`), avec
+`test_fichiers`, `test_qcm`, `test_langues`, `test_claude`, `test_appli`,
+`test_atelier` : ses vraies compilations sont sautées sans compilateur), avec
 les bases communes dans `wiki/tests/base.py` ; `uv run python manage.py test
 wiki.tests.test_qcm` n'en lance qu'une partie.
 
@@ -804,8 +902,11 @@ historique), `claude_views.py` (tout ce qui passe par Claude), `pdf_views.py`
 `qcm_gestion_views.py` (import, rangement, export, signalements, « Mon
 espace »), `langues_views.py`, `hors_ligne_views.py` (QCM hors ligne),
 `explorer_views.py` (« Demander au wiki », graphe), `masque_views.py`,
-`copie_views.py` ; `claude.py` (client, travaux en file, lots, plafond) et
-`claude_demandes.py` (appels courts : explications, tuteur, corrections).
+`copie_views.py`, `atelier_vues.py` (atelier C++) ; `claude.py` (client, travaux en file, lots, plafond),
+`claude_demandes.py` (appels courts : explications, tuteur, corrections),
+`cahiers.py` (lecture des notebooks : étapes, exercices, sorties), `atelier.py`
+(exécutions en cours, espaces de travail, progression) et `atelier_moteur.py`
+(compilation et exécution des programmes, bac à sable ; sans Django).
 
 Le scénario navigateur (`e2e/scenario.js`) lance le wiki sur le coffre de test
 `e2e/vault` : connexion, lecture d'une page et de son panneau « Réviser ce

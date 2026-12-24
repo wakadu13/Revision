@@ -140,8 +140,17 @@ class Attachment:
 
     @cached_property
     def view_url(self):
-        """Adresse pour consulter le fichier : le lecteur intégré pour un PDF."""
-        return reverse("wiki:pdf", args=[str(self.path)]) if self.suffix == ".pdf" else self.url
+        """Adresse pour consulter le fichier : le lecteur intégré pour un PDF, la page
+        de l'atelier C++ pour un notebook Jupyter."""
+        if self.suffix == ".pdf":
+            return reverse("wiki:pdf", args=[str(self.path)])
+        if self.suffix == ".ipynb":
+            return reverse("wiki:cahier", args=[str(self.path)])
+        return self.url
+
+    @property
+    def badge(self):
+        return "Notebook" if self.suffix == ".ipynb" else self.suffix.lstrip(".").upper()
 
 
 @dataclass(eq=False)
@@ -340,9 +349,14 @@ class Vault:
     def pdfs(self):
         return sorted((a for a in self.attachments.values() if a.suffix == ".pdf"), key=lambda a: str(a.path).lower())
 
+    def lisibles(self):
+        """Pièces jointes qui ont leur page dans le wiki : PDF et notebooks Jupyter."""
+        return sorted((a for a in self.attachments.values() if a.suffix in (".pdf", ".ipynb")),
+                      key=lambda a: str(a.path).lower())
+
     @cached_property
     def tree(self):
-        """Arborescence des notes (et des PDF, lisibles dans le wiki) pour la barre latérale."""
+        """Arborescence des notes (et des PDF et notebooks, lisibles dans le wiki) pour la barre latérale."""
         root = {"name": "", "path": "", "folders": {}, "notes": [], "files": []}
 
         def folder(parts):
@@ -356,8 +370,8 @@ class Vault:
 
         for note in self.sorted_notes():
             folder(note.folders)["notes"].append(note)
-        for pdf in self.pdfs():
-            folder(pdf.path.parent.parts)["files"].append(pdf)
+        for piece in self.lisibles():
+            folder(piece.path.parent.parts)["files"].append(piece)
 
         def freeze(node):
             node["folders"] = [freeze(f) for _, f in sorted(node["folders"].items(), key=lambda i: i[0].lower())]

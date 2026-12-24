@@ -20,7 +20,11 @@ from .vault import IGNORED_DIRS, INVALID_NAME_RE
 
 NOTE_EXTS = {".md", ".markdown"}
 LATEX_EXTS = {".tex", ".latex"}
-ATTACHMENT_EXTS = IMAGE_EXTS | AUDIO_EXTS | VIDEO_EXTS | {".pdf"}
+# Notebooks Jupyter (atelier C++) et fichiers qui les accompagnent : en-têtes, sources,
+# données lues par les programmes, corrigés (corriges.json).
+NOTEBOOK_EXTS = {".ipynb", ".hpp", ".h", ".hh", ".cpp", ".cc", ".cxx", ".txt", ".csv", ".json", ".dat"}
+INTEGRABLES = IMAGE_EXTS | AUDIO_EXTS | VIDEO_EXTS | {".pdf"}  # ![[...]] dans une note
+ATTACHMENT_EXTS = INTEGRABLES | NOTEBOOK_EXTS
 MAX_NOTE_SIZE = 5 * 1024 * 1024
 MAX_ATTACHMENT_SIZE = 100 * 1024 * 1024  # PDF scannés compris
 # Images allégées à l'import : réduites à IMAGE_COTE_MAX pixels de côté au plus et
@@ -102,7 +106,8 @@ def import_file(vault, upload, relative, folder="", replace=False, rename=False,
     elif suffix in ATTACHMENT_EXTS:
         is_note, limit = False, MAX_ATTACHMENT_SIZE
     else:
-        return Result(shown, False, "type de fichier non accepté (notes .md ou .tex, images, PDF, audio ou vidéo)")
+        return Result(shown, False, "type de fichier non accepté (notes .md ou .tex, images, PDF, audio, vidéo, "
+                                    "notebooks .ipynb et leurs fichiers .hpp, .cpp, .json...)")
     if upload.size > limit:
         return Result(shown, False, f"trop volumineux (maximum {limit // 1024 // 1024} Mo)")
 

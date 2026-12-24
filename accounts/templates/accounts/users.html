@@ -3,15 +3,17 @@
 {% block content %}
 <article class="note">
   <h1 class="note-title">Utilisateurs</h1>
-  <p class="muted">{{ users|length }} compte{{ users|length|pluralize }}. Les admins modifient le wiki et gèrent les comptes ; les utilisateurs lisent le wiki et font les QCM.</p>
+  <p class="muted">{{ users|length }} compte{{ users|length|pluralize }}. Les admins modifient le wiki et gèrent les comptes ; les utilisateurs lisent le wiki et font les QCM.
+    « C++ » : le compte peut compiler et exécuter ses programmes dans l'<a href="{% url 'wiki:atelier' %}">atelier</a> (toujours pour les admins).</p>
   <table class="users-table">
-    <thead><tr><th>Nom</th><th>Rôle</th><th>État</th><th>Dernière connexion</th><th></th></tr></thead>
+    <thead><tr><th>Nom</th><th>Rôle</th><th>État</th><th title="Compiler et exécuter du C++ dans l'atelier">C++</th><th>Dernière connexion</th><th></th></tr></thead>
     <tbody>
     {% for u in users %}
       <tr>
         <td>{{ u.get_username }}{% if u.is_superuser %} <span class="muted">(super)</span>{% endif %}</td>
         <td><span class="role-badge{% if u.is_staff %} admin{% endif %}">{% if u.is_staff %}admin{% else %}utilisateur{% endif %}</span></td>
         <td>{% if u.is_active %}actif{% else %}<span class="muted">désactivé</span>{% endif %}</td>
+        <td>{% if u.is_staff or cpp_pour_tous or u.pk in cpp_ids %}oui{% else %}<span class="muted">non</span>{% endif %}</td>
         <td class="muted">{{ u.last_login|date:"d/m/Y H:i"|default:"jamais" }}</td>
         <td>
           {% if u != user %}{% if user.is_superuser or not u.is_superuser %}
@@ -20,6 +22,13 @@
             <button class="button small" name="action" value="demote">Rétrograder</button>
             {% else %}
             <button class="button small" name="action" value="promote">Promouvoir admin</button>
+            {% endif %}
+            {% if not u.is_staff and not cpp_pour_tous %}
+            {% if u.pk in cpp_ids %}
+            <button class="button small" name="action" value="cpp_off">Retirer le C++</button>
+            {% else %}
+            <button class="button small" name="action" value="cpp_on" title="Compiler et exécuter du C++ dans l'atelier">Autoriser le C++</button>
+            {% endif %}
             {% endif %}
             {% if u.is_active %}
             <button class="button small" name="action" value="deactivate">Désactiver</button>

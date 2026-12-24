@@ -77,16 +77,25 @@ def users(request):
         user = form.save()
         messages.success(request, f"Compte « {user.get_username()} » créé.")
         return redirect("accounts:users")
+    permission = _permission_cpp()
     return render(request, "accounts/users.html", {
         "users": get_user_model().objects.order_by("-is_staff", "username"),
         "form": form,
+        "cpp_ids": set(permission.user_set.values_list("pk", flat=True)) if permission else set(),
+        "cpp_pour_tous": settings.WIKI_CPP_POUR_TOUS,
     })
+
+
+def _permission_cpp():
+    """Droit d'exécuter du C++ dans l'atelier (wiki/atelier.py), donné compte par compte."""
+    from django.contrib.auth.models import Permission
+    return Permission.objects.filter(codename="executer_cpp", content_type__app_label="wiki").first()
 
 
 @require_POST
 @admin_required
 def user_action(request, pk):
-    """Promouvoir / rétrograder / activer / désactiver un compte."""
+    """Promouvoir / rétrograder / activer / désactiver un compte ; droit d'exécuter du C++."""
     user = get_object_or_404(get_user_model(), pk=pk)
     action = request.POST.get("action")
     if user == request.user:
@@ -102,6 +111,13 @@ def user_action(request, pk):
         if action == "deactivate":
             _end_sessions(user)
         messages.success(request, f"Compte « {user.get_username()} » mis à jour.")
+    elif action in {"cpp_on", "cpp_off"} and (permission := _permission_cpp()) is not None:
+        if action == "cpp_on":
+            user.user_permissions.add(permission)
+        else:
+            user.user_permissions.remove(permission)
+        etat = "peut maintenant" if action == "cpp_on" else "ne peut plus"
+        messages.success(request, f"« {user.get_username()} » {etat} exécuter du C++ dans l'atelier.")
     return redirect("accounts:users")
 
 
