@@ -16,6 +16,19 @@
     });
   }
 
+  // Chaque bibliothèque n'est chargée qu'une fois, même si plusieurs morceaux de page
+  // (cellules de l'atelier C++, aperçu de l'éditeur) la demandent.
+  const charges = {};
+  function une(nom, src, integrity) {
+    if (!charges[nom]) {
+      charges[nom] = loadScript(src, integrity).catch((e) => {
+        delete charges[nom];
+        throw e;
+      });
+    }
+    return charges[nom];
+  }
+
   function loadStyle(href, integrity) {
     const l = document.createElement("link");
     l.rel = "stylesheet";
@@ -169,18 +182,18 @@
         code.parentElement.replaceWith(div);
         nodes.push(div);
       });
-      loadScript(CDN + "mermaid@11.17.2/dist/mermaid.min.js", "sha384-EOXBFmc3gx5mb+vn0vPvvGqACToJD24hhacX5Yx+8NUUQrHIle/Qi5Bg9o3zKwW2").then(() => {
+      une("mermaid", CDN + "mermaid@11.17.2/dist/mermaid.min.js", "sha384-EOXBFmc3gx5mb+vn0vPvvGqACToJD24hhacX5Yx+8NUUQrHIle/Qi5Bg9o3zKwW2").then(() => {
         window.mermaid.initialize({ startOnLoad: false, theme: theme.resolved() === "dark" ? "dark" : "default" });
         window.mermaid.run({ nodes });
-      });
+      }, () => { /* hors ligne : le texte du diagramme reste affiché */ });
     }
 
     // Coloration syntaxique.
     const blocks = root.querySelectorAll(".markdown pre code");
     if (blocks.length) {
-      loadScript(CDN + "@highlightjs/cdn-assets@11.12.0/highlight.min.js", "sha384-wjfDDhOPPdjtva8vWBhWeVprSpmxisEu5aYT3q1JyACqXpdKpo3PWZTMVq24MBix").then(() => {
-        blocks.forEach((el) => window.hljs.highlightElement(el));
-      });
+      une("hljs", CDN + "@highlightjs/cdn-assets@11.12.0/highlight.min.js", "sha384-wjfDDhOPPdjtva8vWBhWeVprSpmxisEu5aYT3q1JyACqXpdKpo3PWZTMVq24MBix").then(() => {
+        blocks.forEach((el) => { if (!el.dataset.highlighted) window.hljs.highlightElement(el); });
+      }, () => { /* hors ligne : code sans couleurs */ });
     }
 
     // Formules LaTeX ($...$ et $$...$$).

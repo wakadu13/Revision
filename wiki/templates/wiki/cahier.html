@@ -44,20 +44,18 @@
   </ul>
 </section>
 {% if cahier.executable %}
-<section class="panel">
+<section class="panel" data-atelier-fichiers>
   <h2>Fichiers créés</h2>
-  {% if fichiers %}
-  <ul class="atelier-fichiers">
+  <ul class="atelier-fichiers"{% if not fichiers %} hidden{% endif %}>
     {% for nom, taille in fichiers %}
     <li><a href="{% url 'wiki:atelier_fichiers' cahier.chemin %}?f={{ nom|urlencode }}" download>{{ nom }}</a> <span class="muted">{{ taille|filesizeformat }}</span></li>
     {% endfor %}
   </ul>
-  <form method="post" action="{% url 'wiki:atelier_vider' cahier.chemin %}" data-confirm="Supprimer tous les fichiers créés par tes programmes pour ce dossier ?">{% csrf_token %}
+  <form method="post" action="{% url 'wiki:atelier_vider' cahier.chemin %}" data-confirm="Supprimer tous les fichiers créés par tes programmes pour ce dossier ?"{% if not fichiers %} hidden{% endif %}>{% csrf_token %}
+    <input type="hidden" name="etape" value="" data-etape>
     <button type="submit" class="button small danger">Vider fichiers_crees</button>
   </form>
-  {% else %}
-  <p class="muted">Les fichiers que tes programmes écrivent (dossier <code>fichiers_crees</code>) apparaîtront ici.</p>
-  {% endif %}
+  <p class="muted"{% if fichiers %} hidden{% endif %}>Les fichiers que tes programmes écrivent (dossier <code>fichiers_crees</code>) apparaîtront ici.</p>
 </section>
 <section class="panel">
   <h2>Directives</h2>

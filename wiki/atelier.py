@@ -25,10 +25,11 @@ import stat
 import tempfile
 import threading
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from django.conf import settings
-from django.db import connection
+from django.db import IntegrityError, connection, transaction
+from django.utils import timezone
 
 from accounts.roles import is_admin
 
@@ -43,7 +44,13 @@ SANS_NOUVELLES = 45  # s sans nouvelles du navigateur : la page est fermée, on 
 GARDE_FIN = 300  # s pendant lesquelles une exécution finie reste lisible
 ATTENTE_PLACE = 180  # s d'attente d'une place libre au plus
 EVENEMENTS_MAX = 20_000
+TEXTE_MEMOIRE_MAX = 400_000  # caractères de sortie gardés en mémoire pour une exécution
+IMAGES_MEMOIRE_MAX = 12_000_000  # caractères (base64) d'images gardés pour une exécution
+SAISIES_MAX = 100  # lignes tapées pas encore lues par le programme
+ATTENTE_PRECEDENTE = 60  # s d'attente au plus de la fin du programme précédent du compte
 LIENS_MAX = 500  # éléments du dossier du notebook visibles depuis l'espace de travail
+# Jamais visibles depuis l'espace de travail : les corrigés et la progression du tutoriel.
+CACHES = {"corriges.json", "progression.json", "fichiers_crees"}
 
 
 # --- Service : compilateur, bac à sable, places --------------------------------
@@ -184,11 +191,18 @@ def chemin_espace(user, cahier):
 
 
 def preparer_espace(user, cahier, vault):
-    """Crée ou met à jour l'espace de travail : (espace, dossier courant du programme)."""
+    """Crée ou met à jour l'espace de travail : (espace, dossier courant du programme).
+
+    L'espace reste au serveur (traversable, pas modifiable par les programmes) : seul son
+    sous-dossier fichiers_crees est confié au compte du bac à sable pendant une exécution."""
     espace = chemin_espace(user, cahier)
     espace.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(espace.parent, 0o711)
     espace.mkdir(exist_ok=True)
+    if espace.is_symlink():
+        raise OSError(f"espace de travail inattendu : {espace}")
+    os.chown(espace, os.geteuid(), os.getegid(), follow_symlinks=False)
+    os.chmod(espace, 0o711)
     cwd = espace / "fichiers_crees"
     # Le programme a pu remplacer fichiers_crees par un lien : on refait un vrai dossier.
     if cwd.is_symlink() or (cwd.exists() and not cwd.is_dir()):
@@ -198,12 +212,16 @@ def preparer_espace(user, cahier, vault):
     voulus = {}
     try:
         for e in sorted(source.iterdir())[:LIENS_MAX]:
-            if not e.name.startswith(".") and e.name != "fichiers_crees":
+            if not e.name.startswith(".") and e.name not in CACHES:
                 voulus[e.name] = str(e)
     except OSError:
         pass
     for e in espace.iterdir():
-        if e.is_symlink() and voulus.get(e.name) != os.readlink(e):
+        if e.name == "fichiers_crees":
+            continue
+        if not e.is_symlink():  # laissé par une ancienne version, quand l'espace était au programme
+            shutil.rmtree(e, ignore_errors=True) if e.is_dir() else e.unlink(missing_ok=True)
+        elif voulus.get(e.name) != os.readlink(e):
             e.unlink()
     for nom, cible in voulus.items():
         lien = espace / nom
@@ -212,40 +230,61 @@ def preparer_espace(user, cahier, vault):
     return espace, cwd
 
 
-def donner(espace, uid):
-    """Confie l'espace au compte du bac à sable (sans suivre les liens vers le coffre)."""
-    os.chown(espace, uid, uid, follow_symlinks=False)
-    os.chmod(espace, 0o700)
-    for racine, dossiers, fichiers in os.walk(espace, followlinks=False):
+def _changer_proprietaire(dossier, uid, gid):
+    """chown -R sans suivre aucun lien (à faire quand aucun programme ne tourne dedans)."""
+    os.chown(dossier, uid, gid, follow_symlinks=False)
+    os.chmod(dossier, 0o700)
+    for racine, dossiers, fichiers in os.walk(dossier, followlinks=False):
         for nom in dossiers + fichiers:
             try:
-                os.chown(os.path.join(racine, nom), uid, uid, follow_symlinks=False)
+                os.chown(os.path.join(racine, nom), uid, gid, follow_symlinks=False)
             except OSError:
                 pass
 
 
-def reprendre(espace):
-    """Après l'exécution : l'espace redevient inaccessible aux comptes du bac à sable."""
+def donner(cwd, uid):
+    """Confie le dossier fichiers_crees au compte du bac à sable, le temps d'une exécution."""
+    _changer_proprietaire(cwd, uid, uid)
+
+
+def reprendre(cwd):
+    """Après l'exécution : fichiers_crees revient au serveur, inaccessible aux comptes du bac à sable."""
     try:
-        os.chown(espace, os.geteuid(), os.getegid(), follow_symlinks=False)
-        os.chmod(espace, 0o700)
+        _changer_proprietaire(cwd, os.geteuid(), os.getegid())
     except OSError:
         pass
 
 
-def taille(dossier, limite=None):
-    total = 0
-    for racine, dossiers, fichiers in os.walk(dossier, followlinks=False):
-        for nom in fichiers:
-            try:
-                s = os.lstat(os.path.join(racine, nom))
-            except OSError:
-                continue
-            if stat.S_ISREG(s.st_mode):
-                total += s.st_size
-        if limite is not None and total > limite:
-            break
+def taille(dossier, limite=None, entrees_max=50_000):
+    """Octets des fichiers du dossier (parcours sûr même pendant qu'un programme y écrit :
+    aucun lien suivi). Trop de fichiers compte comme un dépassement de ``limite``."""
+    total, n = 0, 0
+    try:
+        for _, dossiers, fichiers, fd in os.fwalk(dossier, follow_symlinks=False):
+            n += len(dossiers) + len(fichiers)
+            for nom in fichiers:
+                try:
+                    s = os.stat(nom, dir_fd=fd, follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISREG(s.st_mode):
+                    total += s.st_size
+            if n > entrees_max:
+                return max(total, (limite or 0) + 1)
+            if limite is not None and total > limite:
+                break
+    except OSError:
+        pass
     return total
+
+
+def nom_lisible(nom):
+    """Vrai si le nom de fichier est de l'UTF-8 valide (un programme peut écrire n'importe quels octets)."""
+    try:
+        os.fsencode(nom).decode("utf-8")
+        return True
+    except UnicodeDecodeError:
+        return False
 
 
 def fichiers_crees(user, cahier):
@@ -255,9 +294,11 @@ def fichiers_crees(user, cahier):
         return []
     trouves = []
     for racine, dossiers, fichiers in os.walk(cwd, followlinks=False):
-        dossiers.sort()
+        dossiers[:] = sorted(d for d in dossiers if nom_lisible(d))
         for nom in sorted(fichiers):
             p = Path(racine, nom)
+            if not nom_lisible(nom):
+                continue
             try:
                 s = p.lstat()
             except OSError:
@@ -269,18 +310,36 @@ def fichiers_crees(user, cahier):
     return trouves
 
 
-def fichier_cree(user, cahier, relatif):
-    """Chemin d'un fichier écrit par un programme, ou None (lien, hors du dossier...)."""
-    cwd = (chemin_espace(user, cahier) / "fichiers_crees")
-    if cwd.is_symlink() or not cwd.is_dir():
+def ouvrir_fichier_cree(user, cahier, relatif):
+    """Fichier (ouvert en lecture) écrit par un programme du compte, ou None.
+
+    Ouvert morceau par morceau depuis fichiers_crees, sans jamais suivre de lien : un
+    programme qui tourne encore ne peut pas glisser un lien (ou un lien physique) vers un
+    fichier du serveur entre la vérification et la lecture."""
+    parties = PurePosixPath(relatif).parts
+    if not parties or relatif.startswith("/") or any(x in (".", "..") for x in parties) or not nom_lisible(relatif):
         return None
-    p = cwd / relatif
+    cwd = chemin_espace(user, cahier) / "fichiers_crees"
     try:
-        if not p.resolve().is_relative_to(cwd.resolve()) or p.is_symlink() or not stat.S_ISREG(p.lstat().st_mode):
-            return None
-    except (OSError, ValueError):
+        dossier = os.open(cwd, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
         return None
-    return p
+    try:
+        for x in parties[:-1]:
+            suivant = os.open(x, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dossier)
+            os.close(dossier)
+            dossier = suivant
+        fd = os.open(parties[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dossier)
+    except OSError:
+        return None
+    finally:
+        os.close(dossier)
+    s = os.fstat(fd)
+    if not stat.S_ISREG(s.st_mode) or s.st_nlink != 1:
+        os.close(fd)
+        return None
+    os.set_blocking(fd, True)
+    return os.fdopen(fd, "rb")
 
 
 def vider_fichiers_crees(user, cahier):
@@ -346,15 +405,42 @@ class Execution:
         self.vu = time.monotonic()
         self.fini_le = None
         self.debut = time.monotonic()
+        self.debut_date = timezone.now()
         self.place = None
+        self.interactif = True  # faux : le programme lit les saisies du corrigé ou de //@ entree
+        self.termine = threading.Event()  # tout est fini, place rendue
+        self.precedentes = []  # exécutions du compte arrêtées pour lancer celle-ci
         self._verrou = threading.Lock()
         self._caracteres = 0
+        self._images = 0
+        self._coupe = set()
 
     def ajouter(self, e):
+        """Ajoute un événement, dans les limites de mémoire (texte, images) d'une exécution."""
         with self._verrou:
             if len(self.evenements) >= EVENEMENTS_MAX:
                 return
-            self._caracteres += len(e.get("x", "")) + len(e.get("md", "")) + len(e.get("data", ""))
+            if e["t"] == "image":
+                taille, limite, compteur = len(e.get("data", "")), IMAGES_MEMOIRE_MAX, "_images"
+                note = "(D'autres images ne sont pas affichées : trop lourdes en tout.)\n"
+            elif e["t"] in ("stdout", "stderr", "stdin"):
+                taille, limite, compteur = len(e.get("x", "")), TEXTE_MEMOIRE_MAX, "_caracteres"
+                note = "\n… (suite de la sortie coupée)\n"
+            else:  # cartes et erreurs, écrites par le serveur (messages du compilateur au plus)
+                if len(e.get("x", "")) > moteur.SORTIE_MAX:
+                    e = {**e, "x": e["x"][:moteur.SORTIE_MAX] + "\n…"}
+                self.evenements.append(e)
+                return
+            deja = getattr(self, compteur)
+            if deja + taille > limite:
+                if compteur == "_caracteres" and deja < limite:  # le début du morceau tient encore
+                    self.evenements.append({**e, "x": e["x"][:limite - deja]})
+                    setattr(self, compteur, limite)
+                if compteur not in self._coupe:
+                    self._coupe.add(compteur)
+                    self.evenements.append({"t": "stderr", "x": note})
+                return
+            setattr(self, compteur, deja + taille)
             self.evenements.append(e)
 
     def ecrire(self, flux, texte):
@@ -374,9 +460,14 @@ class Execution:
             return self.evenements[depuis:], len(self.evenements)
 
     def saisir(self, ligne):
+        """Ligne tapée (None : fin de saisie). Faux si elle ne peut pas être prise."""
         self.vu = time.monotonic()
-        if self.etat in ("attente", "compilation", "execution"):
-            self.saisies.put(ligne)
+        if self.etat not in ("attente", "compilation", "execution") or not self.interactif:
+            return False
+        if self.saisies.qsize() >= SAISIES_MAX:
+            return False
+        self.saisies.put(ligne)
+        return True
 
     def arreter(self):
         self.arret.set()
@@ -395,6 +486,12 @@ def trouver(identifiant, user):
     with _verrou_executions:
         ex = _executions.get(identifiant)
     return ex if ex is not None and ex.user_pk == user.pk else None
+
+
+def en_cours(user):
+    """Un programme du compte tourne-t-il (ou attend-il une place) ?"""
+    with _verrou_executions:
+        return any(ex.user_pk == user.pk and not ex.termine.is_set() for ex in _executions.values())
 
 
 def _surveiller():
@@ -418,10 +515,17 @@ def demarrer(user, vault, cahier, cellule, source, libre=False):
         raise PermissionError(s.raison)
     ex = Execution(user, cahier, cellule, source[:SOURCE_MAX], libre)
     with _verrou_executions:
-        # Un seul programme par compte : le précédent (autre onglet...) est arrêté.
-        for autre in _executions.values():
-            if autre.user_pk == user.pk and not autre.fini:
+        # Un seul programme par compte : le précédent (autre onglet...) est arrêté, et le
+        # nouveau attend qu'il ait fini (même espace de travail) ; les exécutions finies
+        # du compte sont oubliées (mémoire).
+        for cle, autre in list(_executions.items()):
+            if autre.user_pk != user.pk:
+                continue
+            if autre.termine.is_set():
+                del _executions[cle]
+            else:
                 autre.arreter()
+                ex.precedentes.append(autre)
         _executions[ex.id] = ex
         if _surveillant is None or not _surveillant.is_alive():
             _surveillant = threading.Thread(target=_surveiller, daemon=True, name="atelier-surveillance")
@@ -439,31 +543,96 @@ def _executer(s, ex, user, vault):
         log.exception("Atelier C++ : erreur pendant l'exécution")
         ex.erreur("Erreur du serveur", "L'exécution a échoué de façon inattendue.")
     finally:
-        if ex.place is not None:
-            s.places.put(ex.place)
-            ex.place = None
-        ex.fini_le = time.monotonic()
-        ex.etat = "fini"
         try:
             _garder(ex)
         except Exception:
             log.exception("Atelier C++ : sortie non enregistrée")
+        _rendre_place(s, ex)
+        ex.fini_le = time.monotonic()
+        ex.etat = "fini"
+        ex.termine.set()
         connection.close()
 
 
+def _rendre_place(s, ex):
+    """Rend la place, seulement si plus rien ne tourne sous son compte : sinon un reste du
+    programme (processus détaché) verrait l'espace du compte qui reprendrait la place."""
+    place, ex.place = ex.place, None
+    if place is None:
+        return
+    if s.uid_base is None:
+        s.places.put(place)
+        return
+    uid = s.uid_base + place
+    if moteur.nettoyer_compte(uid):
+        moteur.nettoyer_temporaires(uid)
+        s.places.put(place)
+        return
+    log.error("Atelier C++ : des processus du compte %s survivent ; place %s mise de côté", uid, place)
+
+    def plus_tard():
+        for _ in range(360):
+            time.sleep(10)
+            if moteur.nettoyer_compte(uid):
+                moteur.nettoyer_temporaires(uid)
+                s.places.put(place)
+                log.warning("Atelier C++ : place %s rendue", place)
+                return
+        log.error("Atelier C++ : place %s perdue jusqu'au redémarrage du serveur", place)
+
+    threading.Thread(target=plus_tard, daemon=True, name="atelier-place").start()
+
+
 def _garder(ex):
-    """Garde le code et la sortie de la cellule pour ce compte."""
+    """Garde le code et la sortie de la cellule pour ce compte.
+
+    Si l'élève a modifié (et enregistré) la cellule pendant que le programme tournait, son
+    nouveau code est gardé : seule la sortie est mise à jour."""
     if ex.cahier.cellule(ex.cellule) is None:
         return
-    ReponseCellule.objects.update_or_create(
-        player=ex.username, cahier=ex.cahier.chemin, cellule=ex.cellule,
-        defaults={"source": ex.source, "sorties": cahiers.limiter(ex.evenements)})
+    sorties = cahiers.limiter(ex.evenements)
+    cle = {"player": ex.username, "cahier": ex.cahier.chemin, "cellule": ex.cellule}
+    for _ in range(2):
+        with transaction.atomic():
+            r = ReponseCellule.objects.select_for_update().filter(**cle).first()
+            if r is None:
+                try:
+                    with transaction.atomic():
+                        ReponseCellule.objects.create(**cle, source=ex.source, sorties=sorties)
+                    return
+                except IntegrityError:  # enregistrée entre-temps par la page : on recommence
+                    continue
+            if r.source != ex.source and r.modifie_le > ex.debut_date:
+                ReponseCellule.objects.filter(pk=r.pk).update(sorties=sorties)
+            else:
+                r.source, r.sorties = ex.source, sorties
+                r.save(update_fields=["source", "sorties", "modifie_le"])
+            return
+
+
+def _attendre_precedentes(ex):
+    """Le programme précédent du compte (arrêté par demarrer) doit avoir rendu l'espace de travail."""
+    limite = time.monotonic() + ATTENTE_PRECEDENTE
+    for autre in ex.precedentes:
+        while not autre.termine.wait(0.2):
+            if ex.arret.is_set():
+                return False
+            if time.monotonic() > limite:
+                ex.erreur("Programme précédent", "Ton programme précédent ne s'arrête pas : réessaie dans un instant.")
+                return False
+    ex.precedentes = []
+    return True
 
 
 def _deroulement(s, ex, user, vault):
     cellule = moteur.analyser(ex.source, temps_max=settings.WIKI_CPP_TEMPS_MAX)
     if ex.libre:
         cellule.verifier = ""
+    ex.interactif = not cellule.verifier and not cellule.entree
+    if not _attendre_precedentes(ex):
+        if ex.arret.is_set():
+            ex.erreur("Arrêt", "Programme arrêté à ta demande.")
+        return
     if cellule.notes or cellule.progression:
         _progression(ex, vault, cellule)
         if not moteur.sans_commentaires("".join(cellule.fichiers.values())).strip():
@@ -490,28 +659,32 @@ def _deroulement(s, ex, user, vault):
 
     ex.etat = "compilation"
     uid = s.uid_base + ex.place if s.uid_base is not None else None
-    atelier = dataclasses.replace(s.atelier, bac=dataclasses.replace(s.atelier.bac, uid=uid, gid=uid))
+    if uid is not None and not moteur.nettoyer_compte(uid):
+        ex.erreur("Serveur occupé", "Réessaie dans un instant.")
+        return
+    atelier = dataclasses.replace(s.atelier, bac=dataclasses.replace(s.atelier.bac, uid=uid, gid=uid, arret=ex.arret))
     espace, cwd = preparer_espace(user, ex.cahier, vault)
     quota = settings.WIKI_CPP_QUOTA << 20
-    if taille(cwd, quota) > quota:
+    occupe = taille(cwd, quota)
+    if occupe > quota:
         ex.erreur("Dossier plein", f"Les fichiers créés par tes programmes dépassent {settings.WIKI_CPP_QUOTA} Mo : "
                                    "vide le dossier fichiers_crees (en bas de la page).")
         return
     construction = Path(tempfile.mkdtemp(prefix="wiki-atelier-"))
     try:
         if uid is not None:
-            donner(espace, uid)
+            donner(cwd, uid)
             os.chown(construction, uid, uid)
         os.chmod(construction, 0o700)
-        _compiler_executer(ex, vault, atelier, cellule, construction, espace, cwd)
+        _compiler_executer(ex, vault, atelier, cellule, construction, espace, cwd, (quota, quota - occupe))
     finally:
         if uid is not None:
             moteur.nettoyer_compte(uid)
-            reprendre(espace)
+            reprendre(cwd)
         shutil.rmtree(construction, ignore_errors=True)
 
 
-def _compiler_executer(ex, vault, atelier, cellule, construction, espace, cwd):
+def _compiler_executer(ex, vault, atelier, cellule, construction, espace, cwd, quota):
     inclure = (vault.root / ex.cahier.dossier).resolve()
     if atelier.bac.uid is not None and not atelier.bac.bwrap and not traversable_par_tous(inclure):
         ex.ecrire("stderr", "⚠ Le dossier du notebook n'est pas lisible par les autres comptes du serveur : le programme "
@@ -533,9 +706,10 @@ def _compiler_executer(ex, vault, atelier, cellule, construction, espace, cwd):
 
     ex.etat = "execution"
     images = moteur.images_du_dossier(cwd)
+    limite, reste = quota
     commun = {"temps": cellule.temps, "memoire": cellule.memoire, "sur_sortie": ex.ecrire, "arret": ex.arret,
-              "arguments": cellule.arguments, "qt": "qt" in cellule.bibliotheques, "lecture": [inclure],
-              "ecriture": [espace]}
+              "arguments": cellule.arguments, "qt": "qt" in cellule.bibliotheques, "lecture": [inclure, espace],
+              "quota": lambda: taille(cwd, limite) > limite, "fichier_max": reste}
     try:
         if cellule.verifier:
             _verifier(ex, vault, atelier, cellule, construction, cwd, commun)
@@ -557,6 +731,9 @@ def _compiler_executer(ex, vault, atelier, cellule, construction, espace, cwd):
 
 def _message_fin(ex, fin, cellule):
     message = moteur.message_fin(fin.code, fin.raison, cellule.temps, cellule.memoire)
+    if fin.raison == "arret":
+        ex.erreur("Arrêt", message)
+        return False
     if fin.raison or fin.code < 0:
         ex.erreur("Arrêt anormal.", message)
         return False
@@ -569,17 +746,21 @@ def _images(ex, cwd, avant):
     """Images écrites par le programme (cv::imwrite, capture Qt...) : affichées sous la cellule."""
     nouvelles = moteur.images_nouvelles(cwd, avant)
     for f in nouvelles[:moteur.IMAGES_MAX]:
+        nom = os.fsencode(f.name).decode("utf-8", "replace")
         try:
-            fd = os.open(f, os.O_RDONLY | os.O_NOFOLLOW)
+            fd = os.open(f, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             with os.fdopen(fd, "rb") as fichier:
-                if os.fstat(fichier.fileno()).st_size > moteur.IMAGE_OCTETS_MAX:
-                    ex.ecrire("stderr", f"{f.name} : image trop lourde pour être affichée ici.\n")
+                s = os.fstat(fichier.fileno())
+                if not stat.S_ISREG(s.st_mode) or s.st_nlink != 1:  # lien physique vers un autre fichier
+                    continue
+                if s.st_size > moteur.IMAGE_OCTETS_MAX:
+                    ex.ecrire("stderr", f"{nom} : image trop lourde pour être affichée ici.\n")
                     continue
                 donnees = fichier.read()
         except OSError:
             continue
         mime = "image/png" if f.suffix.lower() == ".png" else "image/jpeg"
-        ex.ajouter({"t": "image", "mime": mime, "data": base64.b64encode(donnees).decode("ascii"), "nom": f.name})
+        ex.ajouter({"t": "image", "mime": mime, "data": base64.b64encode(donnees).decode("ascii"), "nom": nom})
     if len(nouvelles) > moteur.IMAGES_MAX:
         ex.ecrire("stdout", f"({len(nouvelles) - moteur.IMAGES_MAX} autres images dans fichiers_crees/)\n")
 
@@ -594,23 +775,26 @@ def _verifier(ex, vault, atelier, cellule, construction, cwd, commun):
     verdicts = []
     for essai in essais:
         if ex.arret.is_set():
-            break
+            return  # arrêté : ni verdict ni note
         if essai["entree"]:
             ex.ecrire("stdout", "⌨  Saisie de test : " + " ⏎ ".join(essai["entree"].strip().split("\n")) + "\n")
         fin = moteur.executer(atelier, construction, cwd, entree=essai["entree"] or "", **commun)
         if not fin.sortie.endswith("\n"):
             ex.ecrire("stdout", "\n")
         if not _message_fin(ex, fin, cellule):
-            _noter_verification(ex, vault, cellule, False)
+            if fin.raison != "arret" and not ex.arret.is_set():
+                _noter_verification(ex, vault, cellule, False)
             return
         if essai["sortie"] is None:
             continue
         verdict = moteur.comparer(fin.sortie, essai["sortie"]) if corrige["stable"] else "variable"
         verdicts.append(verdict)
         if verdict != "identique":
-            titre = {"valeurs": "Sortie du corrigé", "different": "Sortie attendue",
+            titre = {"valeurs": "Sortie du corrigé", "proche": "Sortie du corrigé", "different": "Sortie attendue",
                      "variable": "Exemple de sortie du corrigé"}[verdict]
             ex.carte(f"**{titre} :**\n\n```text\n{essai['sortie'].strip()}\n```")
+    if ex.arret.is_set():
+        return
     numero = cellule.verifier
     if not corrige:
         ex.carte(f"ℹ️ Pas de vérification automatique pour l'exercice {numero}.")
@@ -618,6 +802,10 @@ def _verifier(ex, vault, atelier, cellule, construction, cwd, commun):
         ex.carte("❌ **Le résultat ne correspond pas.** Compare avec la sortie attendue "
                  "(seul le texte diffère ? alors c'est bon : clique « ✓ Je l'ai réussi » en bas de l'étape).")
         _noter_verification(ex, vault, cellule, False)
+    elif "proche" in verdicts:
+        ex.carte("🔎 **À comparer** : les valeurs attendues y sont, mais avec des nombres en plus ou en moins "
+                 "(une boucle qui fait un tour de trop ou de moins ? des nombres dans tes messages ?). "
+                 "Compare avec la sortie du corrigé, puis note ton résultat avec les boutons en bas de l'étape.")
     elif "variable" in verdicts:
         ex.carte("🎲 **Résultat variable** d'une exécution à l'autre : compare toi-même avec l'exemple, "
                  "puis note ton résultat avec les boutons en bas de l'étape.")

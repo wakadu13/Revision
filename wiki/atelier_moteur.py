@@ -37,11 +37,12 @@ import resource
 import selectors
 import shutil
 import signal
+import stat
 import subprocess
 import threading
 import time
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
 
@@ -49,6 +50,8 @@ OPTIONS = ["-std=c++20", "-g", "-O0", "-Wall", "-Wextra", "-Wpedantic", "-Wshado
            "-Wconversion", "-Wsign-conversion", "-fdiagnostics-color=never"]
 MEMOIRE = ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
 SORTIE_MAX = 100_000  # octets : arrête les boucles infinies qui affichent
+ECHO_MAX = 100_000  # caractères de saisie répétés dans la sortie (au-delà, envoyés sans écho)
+ENTREE_EN_ATTENTE = 65_536  # octets pas encore lus par le programme : au-delà, les saisies attendent
 IMAGES = (".png", ".jpg", ".jpeg")
 IMAGES_MAX, IMAGE_OCTETS_MAX = 8, 8_000_000
 TEMPS_DEFAUT = 10
@@ -293,6 +296,7 @@ class Bac:
     bwrap: str | None = None  # chemin de bubblewrap, s'il fonctionne
     masques: tuple = ()  # dossiers cachés au programme par bubblewrap (données du wiki)
     path: str = "/usr/local/bin:/usr/bin:/bin"
+    arret: threading.Event | None = None  # arrête la compilation en cours (bouton Arrêter)
 
     def environnement(self, maison, plus=None):
         """Environnement vidé : rien des variables du serveur (clés, mots de passe)."""
@@ -411,18 +415,56 @@ def processus_du_compte(uid):
     return trouves
 
 
-def nettoyer_compte(uid):
-    """Arrête tout ce qui tourne encore sous le compte du bac à sable (processus détachés)."""
-    for _ in range(3):
-        restants = processus_du_compte(uid)
-        if not restants:
-            return
-        for pid in restants:
+def _tuer_tout_le_compte():
+    """Dans un processus d'aide déjà passé sous le compte du bac à sable : kill(-1) atteint
+    d'un coup tous les processus de ce compte (sauf lui-même). Contrairement à « lister puis
+    tuer », un programme qui change sans cesse de numéro (fork, puis le parent se termine)
+    ne peut pas y échapper."""
+    try:
+        os.kill(-1, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def nettoyer_compte(uid, gid=None):
+    """Arrête tout ce qui tourne encore sous le compte du bac à sable (processus détachés).
+
+    Vrai si plus rien ne tourne sous ce compte : il peut alors servir à un autre programme."""
+    true = shutil.which("true") or "/bin/true"
+    for essai in range(20):
+        if not processus_du_compte(uid):
+            return True
+        try:
+            subprocess.run([true], user=uid, group=gid if gid is not None else uid, extra_groups=[],
+                           preexec_fn=_tuer_tout_le_compte, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env={}, cwd="/", timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        time.sleep(0.02 * (essai + 1))
+    return not processus_du_compte(uid)
+
+
+def nettoyer_temporaires(uid):
+    """Efface ce que le compte du bac à sable a laissé dans les dossiers temporaires communs
+    (sans bubblewrap, le programme y écrit) : rien ne passe d'un compte de l'atelier à l'autre.
+
+    À n'appeler qu'une fois ``nettoyer_compte`` réussi (plus aucun processus du compte)."""
+    for racine in ("/tmp", "/var/tmp", "/dev/shm"):
+        try:
+            entrees = list(os.scandir(racine))
+        except OSError:
+            continue
+        for e in entrees:
             try:
-                os.kill(pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
-        time.sleep(0.05)
+                s = e.stat(follow_symlinks=False)
+                if s.st_uid != uid:
+                    continue
+                if stat.S_ISDIR(s.st_mode):
+                    shutil.rmtree(e.path, ignore_errors=True)
+                else:
+                    os.unlink(e.path)
+            except OSError:
+                continue
 
 
 def lancer(argv, *, bac, cwd, env, lecture=(), ecriture=(), cpu, memoire, timeout, argv0=None):
@@ -431,12 +473,20 @@ def lancer(argv, *, bac, cwd, env, lecture=(), ecriture=(), cpu, memoire, timeou
                               memoire=memoire, argv0=argv0, nproc=False)
     p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                          **options)
+    fin = time.monotonic() + timeout
     try:
-        sortie, _ = p.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        tuer(p)
-        sortie, _ = p.communicate()
-        return -signal.SIGKILL, sortie.decode("utf-8", "replace") + f"\nCompilation arrêtée après {timeout} s.\n"
+        while True:
+            try:
+                sortie, _ = p.communicate(timeout=min(0.2, max(0.01, fin - time.monotonic())))
+                break
+            except subprocess.TimeoutExpired:
+                arrete = bac.arret is not None and bac.arret.is_set()
+                if not arrete and time.monotonic() < fin:
+                    continue
+                tuer(p)
+                sortie, _ = p.communicate()
+                fin_texte = "Compilation arrêtée." if arrete else f"Compilation arrêtée après {timeout} s."
+                return -signal.SIGKILL, sortie.decode("utf-8", "replace") + f"\n{fin_texte}\n"
     finally:
         if p.poll() is None:
             tuer(p)
@@ -736,12 +786,12 @@ def images_nouvelles(dossier, avant):
 class Fin:
     code: int
     sortie: str  # sortie standard complète
-    raison: str = ""  # "", "temps", "sortie", "attente", "arret", "duree", "saisie"
+    raison: str = ""  # "", "temps", "sortie", "attente", "arret", "duree", "saisie", "quota"
 
 
 def executer(atelier, dossier, cwd, *, entree=None, temps=TEMPS_DEFAUT, memoire=False, sur_sortie=None,
              saisies=None, arret=None, sur_attente=None, arguments=(), qt=False, lecture=(), ecriture=(),
-             attente_max=300, duree_max=900):
+             attente_max=300, duree_max=900, quota=None, fichier_max=None):
     """Exécute ``dossier/programme`` dans ``cwd``.
 
     entree    : texte complet de std::cin (puis fin de saisie), ou None : lignes lues dans `saisies`
@@ -751,8 +801,16 @@ def executer(atelier, dossier, cwd, *, entree=None, temps=TEMPS_DEFAUT, memoire=
     sur_attente : fonction (bool) appelée quand le programme se met à attendre le clavier, ou cesse
     qt        : programme Qt, qui travaille hors écran (aucune fenêtre ne s'ouvre sur un serveur)
     lecture, ecriture : dossiers en plus visibles dans bubblewrap (lecture seule, ou écriture)
+    quota     : fonction appelée quatre fois par seconde environ, vraie si les fichiers écrits
+                dépassent la place permise (le programme est alors arrêté, raison "quota")
+    fichier_max : taille maximale d'un fichier écrit (octets), si plus petite que celle du bac
+
+    Rien ici ne bloque : l'écriture vers std::cin attend que le programme lise, et les
+    contrôles (arrêt, durée, saisies) continuent même si le programme a fermé ses sorties.
     """
     bac = atelier.bac
+    if fichier_max is not None and fichier_max < bac.fichier_max:
+        bac = replace(bac, fichier_max=max(1, int(fichier_max)))
     plus = {}
     symboles = shutil.which("llvm-symbolizer") or shutil.which("addr2line")
     if symboles:
@@ -777,15 +835,19 @@ def executer(atelier, dossier, cwd, *, entree=None, temps=TEMPS_DEFAUT, memoire=
         argv = ["./programme", *arguments]
         options["executable"] = programme
     p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options)
-    sortie, total, raison = [], 0, ""
+    os.set_blocking(p.stdin.fileno(), False)
+    sortie, total, echo, raison = [], 0, 0, ""
     debut = time.monotonic()
     # Hors écran, personne ne peut fermer la fenêtre : un app.exec() oublié tournerait sans fin.
     echeance = debut + max(3 * temps, 30) if qt else None
     activite = debut
     rapport = RapportMemoire(str(dossier))
     decodeurs = {p.stdout: ("stdout", bytearray()), p.stderr: ("stderr", bytearray())}
+    ouverts = set(decodeurs)  # sorties pas encore fermées par le programme
     clavier = Clavier(p.pid)
-    attend, controle, fini_depuis = False, 0.0, None
+    attend, controle, controle_quota, intervalle_quota, fini_depuis = False, 0.0, debut, 0.25, None
+    a_ecrire = bytearray()  # vers std::cin, pas encore lu par le programme
+    etat = {"ecoute": False, "fermer": False}  # stdin surveillé en écriture ; fermer une fois tout envoyé
 
     def emettre(flux, tampon, fin=False):
         if (memoire or qt) and flux == "stderr":  # ligne par ligne, pour filtrer
@@ -818,34 +880,74 @@ def executer(atelier, dossier, cwd, *, entree=None, temps=TEMPS_DEFAUT, memoire=
             if sur_sortie:
                 sur_sortie(flux, texte)
 
-    def fermer_entree():
-        try:
-            p.stdin.close()
-        except (BrokenPipeError, OSError):
-            pass
-
     try:
         with selectors.DefaultSelector() as sel:
+
+            def ecouter_entree(oui):
+                if oui != etat["ecoute"]:
+                    if oui:
+                        sel.register(p.stdin, selectors.EVENT_WRITE)
+                    else:
+                        sel.unregister(p.stdin)
+                    etat["ecoute"] = oui
+
+            def fermer_entree():
+                ecouter_entree(False)
+                a_ecrire.clear()
+                try:
+                    p.stdin.close()
+                except OSError:
+                    pass
+
+            def envoyer():
+                """Écrit vers std::cin ce que le programme peut recevoir maintenant, sans attendre."""
+                if p.stdin.closed:
+                    a_ecrire.clear()
+                    return
+                while a_ecrire:
+                    try:
+                        n = os.write(p.stdin.fileno(), a_ecrire[:65536])
+                    except BlockingIOError:
+                        break
+                    except OSError:  # le programme a fermé son entrée (ou s'est terminé)
+                        fermer_entree()
+                        return
+                    del a_ecrire[:n]
+                if a_ecrire:
+                    ecouter_entree(True)
+                else:
+                    ecouter_entree(False)
+                    if etat["fermer"]:
+                        fermer_entree()
+
             for tube in decodeurs:
                 sel.register(tube, selectors.EVENT_READ)
             if entree is not None:
-                try:
-                    p.stdin.write(entree.encode())
-                except (BrokenPipeError, OSError):
-                    pass
-                fermer_entree()
-            while sel.get_map():
-                prets = sel.select(timeout=0.05)
+                a_ecrire += entree.encode()
+                etat["fermer"] = True
+                envoyer()
+            while ouverts or not est_fini(p.pid):
+                if sel.get_map():
+                    prets = sel.select(timeout=0.05)
+                else:  # sorties fermées, rien à écrire : on surveille quand même (arrêt, saisies...)
+                    time.sleep(0.05)
+                    prets = []
+                lu = False
                 for cle, _ in prets:
+                    if cle.fileobj is p.stdin:
+                        envoyer()
+                        continue
                     donnees = os.read(cle.fileobj.fileno(), 65536)
                     flux, tampon = decodeurs[cle.fileobj]
                     tampon += donnees
                     emettre(flux, tampon, fin=not donnees)
                     if not donnees:
                         sel.unregister(cle.fileobj)
+                        ouverts.discard(cle.fileobj)
                     total += len(donnees)
+                    lu = True
                 maintenant = time.monotonic()
-                if prets:
+                if lu:
                     activite = maintenant
                 if total > SORTIE_MAX:
                     raison = "sortie"
@@ -859,8 +961,9 @@ def executer(atelier, dossier, cwd, *, entree=None, temps=TEMPS_DEFAUT, memoire=
                 if maintenant - debut > duree_max:
                     raison = "duree"
                     break
-                # Lignes tapées dans le navigateur.
-                while saisies is not None and not p.stdin.closed:
+                # Lignes tapées dans le navigateur (tant que le programme lit ce qu'on lui envoie).
+                while (saisies is not None and not p.stdin.closed and not etat["fermer"]
+                       and len(a_ecrire) < ENTREE_EN_ATTENTE):
                     try:
                         ligne = saisies.get_nowait()
                     except queue.Empty:
@@ -869,16 +972,23 @@ def executer(atelier, dossier, cwd, *, entree=None, temps=TEMPS_DEFAUT, memoire=
                     if ligne is None:
                         if sur_sortie:
                             sur_sortie("stdin", "^D\n")
-                        fermer_entree()
+                        etat["fermer"] = True
+                        envoyer()
                         break
-                    if sur_sortie:
+                    if sur_sortie and echo < ECHO_MAX:
                         sur_sortie("stdin", ligne + "\n")
-                    try:
-                        p.stdin.write((ligne + "\n").encode())
-                        p.stdin.flush()
-                    except (BrokenPipeError, OSError):
-                        fermer_entree()
-                if prets or maintenant - controle < 0.2:
+                        echo += len(ligne) + 1
+                    a_ecrire += (ligne + "\n").encode()
+                    envoyer()
+                # Place prise par les fichiers écrits : contrôlée même si le programme affiche sans
+                # arrêt, quatre fois par seconde (moins souvent si le dossier est long à parcourir).
+                if quota is not None and maintenant - controle_quota >= intervalle_quota:
+                    if quota():
+                        raison = "quota"
+                        break
+                    controle_quota = time.monotonic()
+                    intervalle_quota = max(0.25, 5 * (controle_quota - maintenant))
+                if lu or maintenant - controle < 0.2:
                     continue
                 controle = maintenant  # contrôles espacés de 0,2 s, quand rien n'arrive
                 # Programme fini, mais un processus qu'il a lancé garde la sortie ouverte :
@@ -889,7 +999,7 @@ def executer(atelier, dossier, cwd, *, entree=None, temps=TEMPS_DEFAUT, memoire=
                     if maintenant - fini_depuis > 0.5:
                         break
                     continue
-                if p.stdin.closed:
+                if p.stdin.closed or a_ecrire:
                     continue
                 attend_maintenant = clavier.attend()
                 if attend_maintenant != attend:
@@ -901,7 +1011,7 @@ def executer(atelier, dossier, cwd, *, entree=None, temps=TEMPS_DEFAUT, memoire=
                     break
         if raison:
             tuer(p)
-        if not attendre_sans_recolter(p.pid, max(1.0, duree_max - (time.monotonic() - debut))):
+        if not attendre_sans_recolter(p.pid, 5.0):
             raison = raison or "duree"
         # Le processus principal est fini mais pas encore récolté : son numéro de groupe
         # ne peut pas être réutilisé, on peut arrêter sans risque ce qu'il a laissé tourner.
@@ -914,7 +1024,7 @@ def executer(atelier, dossier, cwd, *, entree=None, temps=TEMPS_DEFAUT, memoire=
         for tube in (p.stdin, p.stdout, p.stderr):
             try:
                 tube.close()
-            except (BrokenPipeError, OSError):
+            except OSError:
                 pass
         if attend and sur_attente:
             sur_attente(False)
@@ -1015,6 +1125,9 @@ def message_fin(code, raison, temps, memoire):
         return "Arrêté : le programme attendait une saisie depuis trop longtemps."
     if raison == "duree":
         return "Arrêté : le programme tournait depuis trop longtemps."
+    if raison == "quota":
+        return ("Arrêté : les fichiers créés par tes programmes dépassent la place permise. "
+                "Vide le dossier fichiers_crees (en bas de la page).")
     conseil = "" if memoire else " Ajoute //@ memoire en tête de cellule pour localiser l'erreur."
     connus = {
         -signal.SIGSEGV: "Erreur de segmentation : accès à une adresse interdite (pointeur nul ou pendant, "
@@ -1049,8 +1162,17 @@ def _sous_suite(petite, grande):
     return all(any(abs(a - b) <= 1e-4 * max(1, abs(a)) for b in reste) for a in petite)
 
 
+def _memes_nombres(a, b):
+    return len(a) == len(b) and all(abs(x - y) <= 1e-4 * max(1, abs(x)) for x, y in zip(a, b))
+
+
 def comparer(obtenu, attendu):
-    """"identique", "valeurs" (mêmes nombres, texte différent) ou "different"."""
+    """Sortie du programme face à celle du corrigé :
+
+    "identique" ; "valeurs" : les mêmes nombres dans le même ordre, seul le texte diffère ;
+    "proche" : les nombres attendus y sont avec d'autres en plus, ou il en manque quelques-uns
+    (une boucle qui fait un tour de trop ou de moins, ou des nombres dans les messages) : à
+    comparer soi-même, sans note automatique ; "different"."""
     if "\n".join(l.rstrip() for l in obtenu.strip().split("\n")) == \
        "\n".join(l.rstrip() for l in attendu.strip().split("\n")):
         return "identique"
@@ -1059,6 +1181,8 @@ def comparer(obtenu, attendu):
         return "identique" if _simplifier(obtenu) == _simplifier(attendu) else "different"
     if _simplifier(obtenu) == _simplifier(attendu) and a == b:
         return "identique"
-    if a and (_sous_suite(b, a) or (len(a) >= 0.7 * len(b) and _sous_suite(a, b))):
+    if _memes_nombres(a, b):
         return "valeurs"
+    if a and (_sous_suite(b, a) or (len(a) >= 0.7 * len(b) and _sous_suite(a, b))):
+        return "proche"
     return "different"

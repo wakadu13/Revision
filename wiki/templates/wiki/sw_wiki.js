@@ -25,10 +25,11 @@ const A_PRECHARGER = [
   CDN + "@highlightjs/cdn-assets@11.12.0/styles/github.min.css",
   CDN + "@highlightjs/cdn-assets@11.12.0/styles/github-dark.min.css",
 ];
-// Pages jamais mises en cache : édition, comptes, API, et le QCM (autre service worker).
+// Pages jamais mises en cache : édition, comptes, API, le QCM (autre service worker) et
+// l'atelier C++ (le code enregistré change à chaque frappe : jamais de copie ancienne).
 const EXCLUS = [/^\/modifier\//, /^\/apercu\//, /^\/nouvelle\//, /^\/importer\//, /^\/transformations/, /^\/claude\//,
   /^\/historique\//, /^\/admin\//, /^\/connexion/, /^\/deconnexion/, /^\/compte/, /^\/utilisateurs/, /^\/inscription/,
-  /^\/api\//, /^\/qcm\//, /^\/hors-ligne\//, /^\/palette\.json/, /^\/recherche\//, /^\/demander\//, /^\/copie\//];
+  /^\/api\//, /^\/qcm\//, /^\/cahier\//, /^\/cahier-telecharger\//, /^\/atelier\//, /^\/hors-ligne\//, /^\/palette\.json/, /^\/recherche\//, /^\/demander\//, /^\/copie\//];
 const DELAI_RESEAU_MS = 5000;
 
 self.addEventListener("install", (event) => {

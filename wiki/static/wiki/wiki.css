@@ -413,7 +413,7 @@ table.quiz-stats form { margin: 0; }
 .editor-cm { --editor-font: var(--font); min-height: 26rem; }
 .editor-cm.is-source { --editor-font: var(--mono); }
 .editor-cm .cm-editor { min-height: 26rem; }
-.editor-cm .cm-selectionBackground { background: var(--selection) !important; }
+.editor-cm .cm-selectionBackground, .atelier-code .cm-selectionBackground { background: var(--selection) !important; }
 .editor-cm .cm-line.cm-heading { font-weight: 700; line-height: 1.3; padding-top: .55em; padding-bottom: .1em; }
 .editor-cm .cm-line.cm-h1 { font-size: 1.7rem; }
 .editor-cm .cm-line.cm-h2 { font-size: 1.4rem; }

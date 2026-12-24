@@ -3,12 +3,14 @@
 
 import json
 from pathlib import PurePosixPath
+from urllib.parse import urlencode
 
 from django.contrib import messages
 from django.http import FileResponse, Http404, HttpResponse, JsonResponse
 from django.shortcuts import redirect
 from django.urls import reverse
 from django.utils.text import get_valid_filename
+from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_GET, require_POST
 
 from accounts.roles import is_admin
@@ -51,6 +53,7 @@ def _url_cahier(chemin, etape=None):
 
 # --- Parcours ------------------------------------------------------------------
 
+@never_cache
 @require_GET
 def accueil(request):
     """Tous les notebooks du coffre, par dossier, avec la progression du compte."""
@@ -130,7 +133,7 @@ def _vue_cellule(vault, cahier, c, reponse, rendus):
         vue["reponse"] = cahiers.est_reponse(c["source"])
         if reponse is not None and vue["reponse"]:
             vue["source"] = reponse.source
-            vue["html"] = cahiers.rendre_markdown(vault, cahier.chemin, reponse.source)
+            vue["html"] = cahiers.rendre_reponse(vault, cahier.chemin, reponse.source)
             vue["modifie"] = True
         else:
             vue["html"] = rendus.get(c["id"], "")
@@ -147,6 +150,7 @@ def _vue_cellule(vault, cahier, c, reponse, rendus):
     return vue
 
 
+@never_cache  # le code enregistré change à chaque frappe : jamais une copie ancienne
 @require_GET
 def cahier(request, path):
     vault = get_vault()
@@ -227,15 +231,16 @@ def api_cellule(request):
         ReponseCellule.objects.filter(player=joueur, cahier=cahier.chemin, cellule=c["id"]).delete()
         return JsonResponse({"cellule": _vue_cellule(vault, cahier, c, None, _rendus(vault, cahier))})
     source = data.get("source")
-    if not isinstance(source, str) or len(source) > atelier.SOURCE_MAX:
-        return _erreur("Texte invalide ou trop long.")
+    limite = cahiers.REPONSE_MAX if c["type"] == "markdown" else atelier.SOURCE_MAX
+    if not isinstance(source, str) or len(source) > limite:
+        return _erreur(f"Texte invalide ou trop long ({limite} caractères au plus).")
     r, cree = ReponseCellule.objects.get_or_create(player=joueur, cahier=cahier.chemin, cellule=c["id"],
                                                    defaults={"source": source})
     if not cree and r.source != source:
         r.source = source
         r.save(update_fields=["source", "modifie_le"])
     if c["type"] == "markdown":
-        return JsonResponse({"html": cahiers.rendre_markdown(vault, cahier.chemin, source)})
+        return JsonResponse({"html": cahiers.rendre_reponse(vault, cahier.chemin, source)})
     return JsonResponse({"ok": True})
 
 
@@ -277,7 +282,7 @@ def api_execution(request, identifiant):
     fini = ex.fini  # lu avant les événements : rien ne manque quand fini est vrai
     evenements, total = ex.lire(depuis)
     vault = get_vault()
-    reponse = {"etat": ex.etat, "attend": ex.attend, "n": total, "fini": fini,
+    reponse = {"etat": ex.etat, "attend": ex.attend, "interactif": ex.interactif, "n": total, "fini": fini,
                "evenements": cahiers.pour_affichage(vault, ex.cahier.chemin, evenements)}
     if fini:
         reponse["etats"] = {e: etat for (_, e), etat in
@@ -296,7 +301,10 @@ def api_saisie(request, identifiant):
     ligne = data.get("ligne")
     if ligne is not None and not isinstance(ligne, str):
         return _erreur("Saisie invalide.")
-    ex.saisir(None if ligne is None else ligne.replace("\r", "").replace("\n", " ")[:10_000])
+    if not ex.saisir(None if ligne is None else ligne.replace("\r", "").replace("\n", " ")[:10_000]):
+        if not ex.interactif:
+            return _erreur("Ce programme lit les saisies du corrigé (ou de //@ entree), pas le clavier.", 409)
+        return _erreur("Le programme ne lit plus ce que tu tapes (ou il est déjà fini).", 429)
     return JsonResponse({"ok": True})
 
 
@@ -327,17 +335,28 @@ def api_noter(request):
     return JsonResponse({"etat": e.etat})
 
 
+@never_cache
 @require_GET
 def fichiers(request, path):
-    """Un fichier écrit par un programme du compte (dossier fichiers_crees), téléchargé."""
+    """Un fichier écrit par un programme du compte (dossier fichiers_crees), téléchargé ;
+    sans ``f`` : la liste de ces fichiers (JSON, rafraîchie par la page après une exécution)."""
     vault = get_vault()
     cahier, erreur = _cahier(vault, path)
     if erreur:
         raise Http404("Notebook introuvable")
-    p = atelier.fichier_cree(request.user, cahier, request.GET.get("f", ""))
-    if p is None:
+    relatif = request.GET.get("f")
+    if relatif is None:
+        base = reverse("wiki:atelier_fichiers", args=[cahier.chemin])
+        return JsonResponse({"fichiers": [
+            {"nom": nom, "taille": octets, "url": f"{base}?{urlencode({'f': nom})}"}
+            for nom, octets in atelier.fichiers_crees(request.user, cahier)]})
+    if atelier.en_cours(request.user):
+        return HttpResponse("Un de tes programmes tourne encore : réessaie quand il a fini.",
+                            status=409, content_type="text/plain; charset=utf-8")
+    fichier = atelier.ouvrir_fichier_cree(request.user, cahier, relatif)
+    if fichier is None:
         raise Http404("Fichier introuvable")
-    reponse = FileResponse(open(p, "rb"), as_attachment=True, filename=p.name)
+    reponse = FileResponse(fichier, as_attachment=True, filename=PurePosixPath(relatif).name)
     reponse.headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
     return reponse
 
@@ -348,8 +367,12 @@ def vider(request, path):
     cahier, erreur = _cahier(vault, path)
     if erreur:
         raise Http404("Notebook introuvable")
-    atelier.vider_fichiers_crees(request.user, cahier)
-    return redirect(_url_cahier(cahier.chemin))
+    if atelier.en_cours(request.user):
+        messages.error(request, "Un de tes programmes tourne encore : vide le dossier quand il a fini.")
+    else:
+        atelier.vider_fichiers_crees(request.user, cahier)
+    etape = request.POST.get("etape", "")
+    return redirect(_url_cahier(cahier.chemin, etape if any(e["id"] == etape for e in cahier.etapes) else None))
 
 
 @require_POST

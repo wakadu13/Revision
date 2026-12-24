@@ -421,6 +421,27 @@ def rendre_markdown(vault, chemin, source):
     return Renderer(vault, note_fictive(chemin)).convert(preparer_markdown(source))
 
 
+REPONSE_MAX = 20_000  # caractères d'une réponse rédigée (cellule ✍️)
+# Python-Markdown met un temps quadratique sur de longues suites de [ ou de ` : au-delà de
+# quelques centaines, ils sont affichés tels quels (réponse piégée qui bloquerait le serveur).
+_PIEGES = (("[", "&#91;"), ("`", "&#96;"))
+
+
+def rendre_reponse(vault, chemin, source):
+    """HTML d'une réponse rédigée par un compte (cellule ✍️), gardé tant que le coffre ne change pas."""
+    cache = vault.__dict__.setdefault("_reponses_rendues", {})
+    cle = (chemin, source)
+    if cle not in cache:
+        texte = source
+        for caractere, entite in _PIEGES:
+            if texte.count(caractere) > 300:
+                texte = texte.replace(caractere, entite)
+        if len(cache) > 500:
+            cache.clear()
+        cache[cle] = rendre_markdown(vault, chemin, texte)
+    return cache[cle]
+
+
 def pour_affichage(vault, chemin, evenements):
     """Événements prêts pour la page : Markdown rendu, HTML nettoyé."""
     sortie = []

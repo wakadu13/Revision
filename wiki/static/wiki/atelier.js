@@ -79,6 +79,8 @@
   }
 
   const attendre = (ms) => new Promise((ok) => setTimeout(ok, ms));
+  /** decodeURIComponent qui ne lève pas d'erreur (un « % » seul dans l'adresse). */
+  const decoder = (t) => { try { return decodeURIComponent(t); } catch { return t; } };
   const sansCouleurs = (t) => String(t || "").replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
   const etatCase = { "réussi": ["ok", "✓", "réussi"], "à revoir": ["revoir", "↻", "à revoir"] };
   const infosEtat = (etat) => etatCase[etat] || ["", "", "pas encore fait"];
@@ -183,6 +185,17 @@
     provide: (f) => CM.EditorView.decorations.from(f),
   });
 
+  // Thème clair ou sombre, suivi en direct (bouton du thème, réglage du système).
+  const theme = new CM.Compartment();
+  const sombre = () => (window.wikiTheme ? window.wikiTheme.resolved() : (document.documentElement.dataset.theme || "light")) === "dark";
+  const apparence = CM.EditorView.theme({
+    ".cm-content": { caretColor: "var(--accent)" },
+    ".cm-cursor, .cm-dropCursor": { borderLeftColor: "var(--accent)", borderLeftWidth: "2px" },
+  });
+  window.addEventListener("wiki:theme", () => {
+    for (const p of programmes) p.vue.dispatch({ effects: theme.reconfigure(CM.EditorView.darkTheme.of(sombre())) });
+  });
+
   function langage() {
     const nom = D.mode === "lecture" ? (D.langage || "python") : "cpp";
     const l = CM.codeLanguage(nom) || CM.codeLanguage("cpp");
@@ -211,12 +224,12 @@
       // Saisie au clavier pendant l'exécution (std::cin).
       this.champ = el("input", { type: "text", autocomplete: "off", spellcheck: "false", "aria-label": "Ligne envoyée au programme (std::cin)" });
       this.champ.addEventListener("keydown", (e) => {
-        if (e.key === "d" && e.ctrlKey) { e.preventDefault(); this.envoyer(null); }
+        if (e.key === "d" && e.ctrlKey) { e.preventDefault(); this.finSaisie(); }
       });
       this.saisie = el("form.atelier-saisie", { hidden: true, onsubmit: (e) => { e.preventDefault(); this.envoyer(this.champ.value); } },
         el("label", {}, el("span", {}, "std::cin ←"), this.champ),
         el("button.button.small.primary", { type: "submit" }, "Envoyer ⏎"),
-        bouton("Fin de saisie (Ctrl+D)", () => this.envoyer(null)));
+        bouton("Fin de saisie (Ctrl+D)", () => this.finSaisie()));
 
       const executable = D.executable;
       const editeur = el("div.atelier-code");
@@ -227,7 +240,7 @@
           extensions: [
             CM.lineNumbers(), CM.highlightActiveLineGutter(), CM.history(), CM.drawSelection(),
             CM.bracketMatching(), CM.closeBrackets(), CM.indentOnInput(), CM.indentUnit.of("    "),
-            CM.syntaxHighlighting(style), langage(), erreurs,
+            CM.syntaxHighlighting(style), langage(), erreurs, apparence, theme.of(CM.EditorView.darkTheme.of(sombre())),
             CM.EditorView.contentAttributes.of({ "aria-label": "Code de la cellule" }),
             CM.EditorState.readOnly.of(D.mode === "lecture"),
             CM.keymap.of([
@@ -326,12 +339,16 @@
       } catch (e) {
         this.etat.textContent = "Interrompu";
         this.sorties.ajouter({ t: "erreur", titre: "Arrêt", x: e.message });
+        // Le serveur n'a peut-être pas reçu (ni gardé) ce code : on l'enregistre à part.
+        this.modifie = true;
+        this.enregistrer();
       } finally {
         this.id = null;
         this.saisie.hidden = true;
         this.boite.classList.remove("attend");
         this.occupe(false);
         this.origine.hidden = false;
+        rafraichirFichiers();
       }
       const lignes = this.sorties.lignesErreur();
       if (lignes.length) this.vue.dispatch({ effects: marquer.of(lignes) });
@@ -354,6 +371,11 @@
         }
         for (const e of r.evenements) this.sorties.ajouter(e);
         n = r.n;
+        // Page quittée sans rechargement (plein écran) : inutile de laisser tourner le programme.
+        if (!zone.isConnected && !r.fini && !this.abandonne) {
+          this.abandonne = true;
+          this.arreter();
+        }
         this.montrer(r);
         if (r.fini) {
           if (r.etats) majEtats(r.etats);
@@ -367,11 +389,16 @@
     montrer(r) {
       const mots = { attente: "En attente d'une place…", compilation: "Compilation…", execution: "Exécution…" };
       if (!r.fini) this.etat.textContent = r.attend ? "Le programme attend ta saisie" : (mots[r.etat] || "");
-      const enMarche = r.etat === "execution" && !r.fini;
-      if (enMarche && this.saisie.hidden) this.saisie.hidden = false;
-      if (r.attend && !this.boite.classList.contains("attend")) {
+      // Pas de saisie au clavier quand le programme lit les saisies du corrigé (ou de //@ entree).
+      const enMarche = r.etat === "execution" && !r.fini && r.interactif !== false;
+      this.saisie.hidden = !enMarche;
+      if (r.attend && enMarche && !this.boite.classList.contains("attend")) {
         this.boite.classList.add("attend");
-        if (!this.vue.hasFocus) this.champ.focus({ preventScroll: true });
+        // Le curseur va dans la ligne std::cin, sauf si on écrit ailleurs sur la page.
+        const actif = document.activeElement;
+        if (!actif || actif === document.body || (this.boite.contains(actif) && !this.vue.hasFocus)) {
+          this.champ.focus({ preventScroll: true });
+        }
       } else if (!r.attend) {
         this.boite.classList.remove("attend");
       }
@@ -384,9 +411,19 @@
       try {
         await api(D.urls.execution.replace("ID", encodeURIComponent(id)) + "saisie/", { ligne });
       } catch (e) {
+        if (ligne !== null && !this.champ.value) this.champ.value = ligne; // rien n'est perdu
         avertir(e.message);
       }
-      this.champ.focus({ preventScroll: true });
+      if (this.id === id) this.champ.focus({ preventScroll: true });
+    }
+
+    /** Ctrl+D : envoie d'abord ce qui est tapé, puis la fin de saisie. */
+    async finSaisie() {
+      if (this.champ.value) {
+        await this.envoyer(this.champ.value);
+        if (this.champ.value) return; // la ligne n'est pas partie : pas de fin de saisie non plus
+      }
+      await this.envoyer(null);
     }
 
     async arreter() {
@@ -409,6 +446,9 @@
 
   // ---------- Cellules de texte ----------
 
+  const REPONSE_MAX = 20000; // caractères d'une réponse rédigée (cahiers.REPONSE_MAX)
+  const brouillons = new Set(); // réponses en cours d'écriture : fonctions qui les enregistrent
+
   function vueTexte(c) {
     if (!c.reponse) {
       const boite = el("div.atelier-texte.markdown");
@@ -424,26 +464,51 @@
         el("button.button.small", { type: "button", onclick: ecrire, title: "Écrire ma réponse (ou double-clic)" }, "✎ Écrire")));
     };
     const ecrire = () => {
-      const champ = el("textarea", { "aria-label": "Ma réponse (Markdown)", rows: Math.min(20, Math.max(5, c.source.split("\n").length + 2)) });
+      const initial = c.source;
+      let enregistre = c.source;
+      let minuterie;
+      const champ = el("textarea", { "aria-label": "Ma réponse (Markdown)", maxlength: REPONSE_MAX,
+        rows: Math.min(20, Math.max(5, c.source.split("\n").length + 2)) });
       champ.value = c.source;
-      const valider = async () => {
+      const etat = el("span.atelier-etat", { role: "status" });
+      // Brouillon enregistré en cours de frappe : rien n'est perdu si la page se ferme.
+      const sauver = async (options) => {
+        clearTimeout(minuterie);
+        const texte = champ.value;
+        if (texte === enregistre) return true;
         try {
-          const { html } = await api(D.urls.cellule, { chemin: D.chemin, cellule: c.id, source: champ.value });
-          c.source = champ.value;
+          const { html } = await api(D.urls.cellule, { chemin: D.chemin, cellule: c.id, source: texte }, options);
+          enregistre = c.source = texte;
           c.html = html;
-          lire();
+          etat.textContent = "Brouillon enregistré";
+          return true;
         } catch (e) {
+          etat.textContent = "Non enregistré";
           avertir("Non enregistré : " + e.message);
+          return false;
         }
       };
+      brouillons.add(sauver);
+      const fermer = () => { brouillons.delete(sauver); lire(); };
+      const valider = async () => { if (await sauver()) fermer(); };
+      const annuler = async () => {
+        if (champ.value !== initial && !window.confirm("Abandonner ce que tu viens d'écrire ?")) return;
+        champ.value = initial;
+        if (await sauver()) fermer();
+      };
+      champ.addEventListener("input", () => {
+        etat.textContent = "";
+        clearTimeout(minuterie);
+        minuterie = setTimeout(sauver, 1500);
+      });
       champ.addEventListener("keydown", (e) => {
         if (e.key === "Enter" && (e.ctrlKey || e.metaKey || e.shiftKey)) { e.preventDefault(); valider(); }
-        if (e.key === "Escape") { e.preventDefault(); lire(); }
+        if (e.key === "Escape") { e.preventDefault(); annuler(); }
       });
       boite.replaceChildren(el("div.atelier-redaction", {}, champ, el("div.atelier-actions", {},
         el("button.button.small.primary", { type: "button", onclick: valider }, "Enregistrer"),
-        el("button.button.small", { type: "button", onclick: lire }, "Annuler"),
-        el("span.muted", {}, "Ctrl+Entrée : enregistrer"))));
+        el("button.button.small", { type: "button", onclick: annuler }, "Annuler"),
+        el("span.muted", {}, "Ctrl+Entrée : enregistrer"), etat)));
       champ.focus();
     };
     lire();
@@ -494,7 +559,7 @@
 
   let courante = null;
 
-  function dessinerPlan() {
+  function dessinerPlan({ replier = false } = {}) {
     const lien = (e) => el("a" + (e === courante ? ".actif" : ""), { href: "#" + encodeURIComponent(e.id), "aria-current": e === courante && "step" },
       e.exercice ? caseEtat(e.etat) : null, el("span", {}, e.titre));
     // Tutoriel : les leçons d'abord, puis les exercices.
@@ -502,7 +567,7 @@
     const lecons = D.etapes.filter((e) => !exercices.includes(e));
     const garder = [...plan.querySelectorAll(".cahier-chemin, .cahier-titre")];
     const liste = el("div.cahier-liste", {}, lecons.map(lien), exercices.length ? [el("h2", {}, "Exercices"), exercices.map(lien)] : []);
-    const ouvert = plan.querySelector("details")?.open ?? false;
+    const ouvert = !replier && (plan.querySelector("details")?.open ?? false);
     plan.replaceChildren(...garder, el("details.cahier-sommaire", { open: ouvert },
       el("summary", {}, `Étape ${D.etapes.indexOf(courante) + 1} sur ${D.etapes.length}`)), liste);
     // Petits écrans : la liste se replie dans « Étape n sur N ».
@@ -510,12 +575,20 @@
   }
 
   function etapeDe(ancre) {
-    const id = decodeURIComponent(ancre || "").replace(/^cell-id=/, "");
+    const id = decoder(ancre || "").replace(/^cell-id=/, "");
     return D.etapes.find((e) => e.id === id) || D.etapes.find((e) => e.cellules.some((c) => c.id === id)) || null;
   }
 
   function afficher() {
-    const etape = etapeDe(location.hash.slice(1)) || D.etapes[0];
+    if (!zone.isConnected) { // page quittée sans rechargement (plein écran)
+      window.removeEventListener("hashchange", afficher);
+      return;
+    }
+    const ancre = location.hash.slice(1);
+    let etape = etapeDe(ancre);
+    // Lien vers un titre ou une note de bas de page de l'étape affichée : le navigateur s'en charge.
+    if (!etape && ancre && courante && document.getElementById(decoder(ancre))) return;
+    etape = etape || courante || D.etapes[0];
     if (!etape) {
       zone.replaceChildren(el("p.muted", {}, "Ce notebook est vide."));
       return;
@@ -527,11 +600,13 @@
       : el("a.button", { href: D.urls.accueil }, "Retour à l'atelier"));
     zone.replaceChildren(vueEtape(etape), el("nav.atelier-pied", { "aria-label": "Étapes voisines" },
       voisin(D.etapes[i - 1], (t) => "← " + t), voisin(D.etapes[i + 1], (t) => t + " →")));
-    dessinerPlan();
+    dessinerPlan({ replier: changement });
+    for (const champ of document.querySelectorAll("[data-atelier-fichiers] [data-etape]")) champ.value = etape.id;
     if (changement) {
-      plan.querySelector(".actif")?.scrollIntoView({ block: "nearest" });
-      const cible = location.hash && document.getElementById(decodeURIComponent(location.hash.slice(1)));
-      if (!cible) window.scrollTo(0, 0);
+      [...plan.querySelectorAll(".actif")].find((a) => a.offsetParent)?.scrollIntoView({ block: "nearest" });
+      const cible = ancre && document.getElementById(decoder(ancre));
+      if (cible) cible.scrollIntoView();
+      else window.scrollTo(0, 0);
     }
     document.title = `${etape.titre} · ${D.titre}`;
     try {
@@ -539,12 +614,40 @@
     } catch { /* stockage indisponible */ }
   }
 
+  // ---------- Fichiers créés (panneau de droite) ----------
+
+  const tailleLisible = (o) => (o < 1024 ? `${o} octets` : o < 1048576 ? `${(o / 1024).toFixed(1)} Ko` : `${(o / 1048576).toFixed(1)} Mo`)
+    .replace(".", ",");
+
+  async function rafraichirFichiers() {
+    const panneau = document.querySelector("[data-atelier-fichiers]");
+    if (!panneau || !D.urls.fichiers) return;
+    let liste;
+    try {
+      ({ fichiers: liste } = await api(D.urls.fichiers));
+    } catch { return; /* la liste se mettra à jour au prochain chargement */ }
+    const ul = panneau.querySelector("ul");
+    ul.replaceChildren(...liste.map((f) => el("li", {}, el("a", { href: f.url, download: true }, f.nom), " ",
+      el("span.muted", {}, tailleLisible(f.taille)))));
+    ul.hidden = !liste.length;
+    panneau.querySelector("form").hidden = !liste.length;
+    panneau.querySelector("p.muted").hidden = !!liste.length;
+  }
+
+  // ---------- Page quittée ----------
+
+  /** Enregistre tout ce qui ne l'est pas encore (keepalive : la requête survit à la page). */
+  function toutEnregistrer() {
+    for (const p of programmes) p.enregistrer({ keepalive: true });
+    for (const sauver of brouillons) sauver({ keepalive: true });
+  }
+
   window.addEventListener("hashchange", afficher);
+  // Mobile : la page peut être tuée en arrière-plan sans « pagehide ».
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") toutEnregistrer(); });
   window.addEventListener("pagehide", () => {
-    for (const p of programmes) {
-      p.enregistrer({ keepalive: true });
-      p.abandonner();
-    }
+    toutEnregistrer();
+    for (const p of programmes) p.abandonner();
   });
   afficher();
 })();

@@ -150,6 +150,14 @@ class CahiersTests(WikiTestCase):
         self.assertIn('href="/cahier/cpp/01-bases.ipynb"', html)
         self.assertIn('href="/cahier/cpp/02-suite.ipynb"', html)
 
+    def test_comparer_les_sorties(self):
+        attendu = "Entre un entier : Le double de 7 est 14\n"
+        self.assertEqual(atelier_moteur.comparer("Entre un entier : Le double de 7 est 14  \n", attendu), "identique")
+        self.assertEqual(atelier_moteur.comparer("Saisis : le double de 7 vaut 14\n", attendu), "valeurs")
+        # Les nombres attendus avec d'autres en plus (ou un en moins) : à comparer, pas réussi.
+        self.assertEqual(atelier_moteur.comparer("Essai 1 : le double de 7 est 14\n", attendu), "proche")
+        self.assertEqual(atelier_moteur.comparer("Le double de 8 est 16\n", attendu), "different")
+
     def test_markdown_dans_details(self):
         html = cahiers.rendre_markdown(get_vault(), "cpp/01-bases.ipynb", TUTO[7]["source"])
         self.assertIn('<code class="language-cpp">', html)
@@ -279,21 +287,48 @@ class PagesTests(WikiTestCase):
 
     def test_fichiers_crees_proteges(self):
         vault = get_vault()
+        self.write("cpp/outil.hpp", "inline int f() { return 1; }\n")
         c = cahiers.charger(vault, "cpp/01-bases.ipynb")
         espace, cwd = atelier.preparer_espace(self.reader, c, vault)
         (cwd / "resultat.txt").write_text("42", encoding="utf-8")
         secret = Path(self.tmp.name) / "secret.txt"
         secret.write_text("secret", encoding="utf-8")
         os.symlink(secret, cwd / "lien.txt")
-        self.assertEqual(atelier.fichiers_crees(self.reader, c), [("resultat.txt", 2)])
+        (cwd / "sous").mkdir()
+        os.symlink(Path(self.tmp.name), cwd / "sous" / "dossier")
+        os.link(secret, cwd / "dur.txt")  # lien physique vers un fichier du serveur
+        # Un nom qui n'est pas de l'UTF-8 (écrit par un programme) ne casse pas la page.
+        open(os.path.join(os.fsencode(cwd), b"r\xe9sultat.txt"), "wb").close()
+        self.assertEqual(atelier.fichiers_crees(self.reader, c), [("dur.txt", 6), ("resultat.txt", 2)])
+        self.assertEqual(self.client.get("/cahier/cpp/01-bases.ipynb").status_code, 200)
         url = reverse("wiki:atelier_fichiers", args=["cpp/01-bases.ipynb"])
         r = self.client.get(url, {"f": "resultat.txt"})
         self.assertEqual(b"".join(r.streaming_content), b"42")
         self.assertIn("attachment", r["Content-Disposition"])
-        self.assertEqual(self.client.get(url, {"f": "lien.txt"}).status_code, 404)
-        self.assertEqual(self.client.get(url, {"f": "../" * 6 + "etc/passwd"}).status_code, 404)
-        # Les éléments du dossier du notebook sont visibles depuis l'espace (../images...).
-        self.assertTrue((espace / "corriges.json").is_symlink())
+        for refuse in ("lien.txt", "dur.txt", "sous/dossier/secret.txt", "../" * 6 + "etc/passwd", "sous", "",
+                       "/etc/passwd"):
+            self.assertEqual(self.client.get(url, {"f": refuse}).status_code, 404, refuse)
+        # Sans « f » : la liste, pour la page qui la rafraîchit après une exécution.
+        liste = self.client.get(url).json()["fichiers"]
+        self.assertEqual([f["nom"] for f in liste], ["dur.txt", "resultat.txt"])
+        # Pendant qu'un programme du compte tourne : ni téléchargement ni vidage.
+        ex = atelier.Execution(self.reader, c, "01-002", "", False)
+        atelier._executions[ex.id] = ex
+        self.addCleanup(atelier._executions.pop, ex.id, None)
+        self.assertEqual(self.client.get(url, {"f": "resultat.txt"}).status_code, 409)
+        self.client.post(reverse("wiki:atelier_vider", args=["cpp/01-bases.ipynb"]))
+        self.assertTrue((cwd / "resultat.txt").exists())
+        ex.termine.set()
+        self.assertEqual(self.client.get(url, {"f": "resultat.txt"}).status_code, 200)
+        # Les éléments du dossier du notebook sont visibles depuis l'espace (../outil.hpp...),
+        # mais pas les corrigés ni la progression.
+        self.assertTrue((espace / "outil.hpp").is_symlink())
+        self.assertFalse((espace / "corriges.json").exists())
+        # L'espace reste au serveur (le programme n'y écrit pas, seulement dans fichiers_crees).
+        self.assertEqual(espace.stat().st_uid, os.geteuid())
+        (espace / "laisse.bin").write_bytes(b"x")  # écrit par une ancienne version
+        atelier.preparer_espace(self.reader, c, vault)
+        self.assertFalse((espace / "laisse.bin").exists())
         # fichiers_crees remplacé par un lien : refait en vrai dossier.
         import shutil
         shutil.rmtree(cwd)
@@ -301,8 +336,69 @@ class PagesTests(WikiTestCase):
         self.assertEqual(atelier.fichiers_crees(self.reader, c), [])
         _, cwd = atelier.preparer_espace(self.reader, c, vault)
         self.assertFalse(cwd.is_symlink())
-        self.client.post(reverse("wiki:atelier_vider", args=["cpp/01-bases.ipynb"]))
+        r = self.client.post(reverse("wiki:atelier_vider", args=["cpp/01-bases.ipynb"]), {"etape": "01-004"})
+        self.assertRedirects(r, "/cahier/cpp/01-bases.ipynb#01-004", fetch_redirect_response=False)
         self.assertFalse(cwd.exists())
+
+    def test_reponse_redigee_limitee(self):
+        corps = {"chemin": "cpp/01-bases.ipynb", "cellule": "01-006"}
+        trop = self.api("wiki:atelier_cellule", {**corps, "source": "x" * (cahiers.REPONSE_MAX + 1)})
+        self.assertEqual(trop.status_code, 400)
+        # Une longue suite de [ (très lente pour Python-Markdown) est affichée telle quelle, vite.
+        debut = time.monotonic()
+        r = self.api("wiki:atelier_cellule", {**corps, "source": "[" * cahiers.REPONSE_MAX})
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("[[[[", r.json()["html"])
+        self.assertEqual(self.client.get("/cahier/cpp/01-bases.ipynb").status_code, 200)
+        self.assertLess(time.monotonic() - debut, 5)
+        # Le code d'une cellule peut être plus long qu'une réponse rédigée.
+        r = self.api("wiki:atelier_cellule", {**corps, "cellule": "01-005", "source": "x" * (cahiers.REPONSE_MAX + 1)})
+        self.assertEqual(r.status_code, 200)
+
+    def test_pages_jamais_en_cache(self):
+        for url in ("/cahier/cpp/01-bases.ipynb", reverse("wiki:atelier")):
+            self.assertIn("no-cache", self.client.get(url)["Cache-Control"], url)
+
+    def test_execution_bornee_en_memoire(self):
+        c = cahiers.charger(get_vault(), "cpp/01-bases.ipynb")
+        ex = atelier.Execution(self.reader, c, "01-002", "", False)
+        ex.ecrire("stdout", "a" * (atelier.TEXTE_MEMOIRE_MAX - 10))
+        ex.ecrire("stdout", "b" * 100)
+        ex.ecrire("stdout", "c" * 100)
+        texte = "".join(e["x"] for e in ex.evenements)
+        self.assertEqual(texte.count("b"), 10)
+        self.assertNotIn("c", texte.replace("coupée", ""))
+        self.assertEqual(texte.count("suite de la sortie coupée"), 1)
+        image = {"t": "image", "mime": "image/png", "data": "A" * (atelier.IMAGES_MEMOIRE_MAX // 2 + 1), "nom": "i.png"}
+        for _ in range(3):
+            ex.ajouter(dict(image))
+        self.assertEqual(sum(e["t"] == "image" for e in ex.evenements), 1)
+        # Saisies : bornées, et refusées quand le programme lit celles du corrigé.
+        self.assertTrue(all(ex.saisir("1") for _ in range(atelier.SAISIES_MAX)))
+        self.assertFalse(ex.saisir("1"))
+        ex.interactif = False
+        ex.saisies = __import__("queue").Queue()
+        self.assertFalse(ex.saisir("1"))
+
+    def test_sortie_gardee_sans_ecraser_un_code_plus_recent(self):
+        c = cahiers.charger(get_vault(), "cpp/01-bases.ipynb")
+        cle = {"player": "lecteur", "cahier": c.chemin, "cellule": "01-002"}
+        # Code enregistré avant le lancement : remplacé par celui qui a tourné.
+        ReponseCellule.objects.create(**cle, source="ancien")
+        ex = atelier.Execution(self.reader, c, "01-002", "lance", False)
+        ex.ecrire("stdout", "1\n")
+        atelier._garder(ex)
+        r = ReponseCellule.objects.get(**cle)
+        self.assertEqual((r.source, r.sorties), ("lance", [{"t": "stdout", "x": "1\n"}]))
+        # Code modifié (et enregistré par la page) pendant l'exécution : gardé, seule la sortie change.
+        ex = atelier.Execution(self.reader, c, "01-002", "lance", False)
+        ReponseCellule.objects.filter(**cle).update(source="tape pendant")
+        r = ReponseCellule.objects.get(**cle)
+        r.save(update_fields=["modifie_le"])
+        ex.ecrire("stdout", "2\n")
+        atelier._garder(ex)
+        r = ReponseCellule.objects.get(**cle)
+        self.assertEqual((r.source, r.sorties), ("tape pendant", [{"t": "stdout", "x": "2\n"}]))
 
 
 @unittest.skipUnless(COMPILATEUR, "aucun compilateur C++ sur cette machine")
@@ -429,6 +525,94 @@ class ExecutionTests(TransactionTestCase):
             time.sleep(0.1)
         self.assertTrue(d["fini"])
         self.assertIn("arrêté", json.dumps(d["evenements"], ensure_ascii=False))
+
+    def attendre_execution(self, url):
+        limite = time.monotonic() + 60
+        while (d := self.client.get(url).json())["etat"] != "execution" and time.monotonic() < limite:
+            time.sleep(0.05)
+        self.assertEqual(d["etat"], "execution")
+        return d
+
+    def finir(self, url, secondes=30):
+        limite = time.monotonic() + secondes
+        evenements = []
+        while time.monotonic() < limite:
+            d = self.client.get(url, {"depuis": len(evenements)}).json()
+            evenements += d["evenements"]
+            if d["fini"]:
+                return evenements, d
+            time.sleep(0.1)
+        self.fail("l'exécution ne s'est pas arrêtée")
+
+    def demarrer(self, source, cellule="01-002"):
+        r = self.client.post(reverse("wiki:atelier_executer"), json.dumps(
+            {"chemin": "cpp/01-bases.ipynb", "cellule": cellule, "source": source}), content_type="application/json")
+        self.assertEqual(r.status_code, 200, r.content)
+        return reverse("wiki:atelier_execution", args=[r.json()["id"]])
+
+    def test_arret_meme_si_le_programme_ne_lit_pas_ses_saisies(self):
+        # Plus de saisies que le tube vers std::cin n'en contient (64 Kio) : rien ne bloque.
+        url = self.demarrer("#include <unistd.h>\nint main() { for (;;) pause(); }")
+        self.attendre_execution(url)
+        for _ in range(10):
+            self.client.post(url + "saisie/", json.dumps({"ligne": "a" * 10_000}), content_type="application/json")
+        self.client.post(url + "arreter/")
+        debut = time.monotonic()
+        evenements, _ = self.finir(url)
+        self.assertLess(time.monotonic() - debut, 15)
+        self.assertIn("arrêté à ta demande", json.dumps(evenements, ensure_ascii=False))
+
+    def test_arret_meme_si_le_programme_ferme_ses_sorties(self):
+        url = self.demarrer("#include <unistd.h>\nint main() { close(1); close(2); for (;;) pause(); }")
+        self.attendre_execution(url)
+        time.sleep(0.5)
+        self.client.post(url + "arreter/")
+        self.finir(url, 15)
+
+    def test_place_controlee_pendant_l_execution(self):
+        source = ('#include <fstream>\n#include <string>\n#include <unistd.h>\nint main() {\n'
+                  '  std::string bloc(256 * 1024, \'x\');\n'
+                  '  for (int i = 0; i < 400; ++i) { std::ofstream("f" + std::to_string(i)) << bloc; usleep(20000);'
+                  ' if (i % 5 == 0) { std::cout << "." << std::flush; } }\n}\n').replace("20000", "50000")
+        source = source.replace("#include <fstream>", "#include <fstream>\n#include <iostream>")
+        with override_settings(WIKI_CPP_QUOTA=1):
+            evenements, _ = self.finir(self.demarrer(source), 60)
+        self.assertIn("place permise", json.dumps(evenements, ensure_ascii=False))
+        cahier = cahiers.charger(get_vault(), "cpp/01-bases.ipynb")
+        self.assertLess(sum(t for _, t in atelier.fichiers_crees(self.user, cahier)), 6 << 20)
+        # Dossier plein : le programme suivant ne se lance pas.
+        with override_settings(WIKI_CPP_QUOTA=1):
+            evenements, _ = self.lancer("int main() {}")
+        self.assertEqual(evenements[-1]["titre"], "Dossier plein")
+
+    def test_arret_pendant_la_verification_ne_compte_pas(self):
+        url = self.demarrer("//@ verifier 1.1\n#include <iostream>\nint main() { int n; std::cin >> n; for (;;) {} }",
+                            cellule="01-005")
+        d = self.attendre_execution(url)
+        self.assertFalse(d["interactif"])  # les saisies viennent du corrigé
+        r = self.client.post(url + "saisie/", json.dumps({"ligne": "1"}), content_type="application/json")
+        self.assertEqual(r.status_code, 409)
+        self.client.post(url + "arreter/")
+        self.finir(url)
+        self.assertFalse(ExerciceAtelier.objects.filter(player="eleve", exercice="1.1").exists())
+
+    def test_sortie_proche_sans_note(self):
+        source = DOUBLE.replace('"Le double de "', '"Essai 1 : le double de "')
+        evenements, d = self.lancer(source, cellule="01-005")
+        cartes = " ".join(e.get("html", "") for e in evenements if e["t"] == "carte")
+        self.assertIn("À comparer", cartes)
+        self.assertNotIn("réussi", cartes)
+        self.assertEqual(d["etats"], {})
+
+    def test_deux_executions_du_meme_compte_a_la_suite(self):
+        # La seconde attend que la première (arrêtée) ait rendu l'espace de travail.
+        premiere = self.demarrer("#include <unistd.h>\nint main() { for (;;) pause(); }")
+        self.attendre_execution(premiere)
+        evenements, _ = self.lancer('#include <fstream>\n#include <iostream>\nint main() {'
+                                    ' std::cout << std::ofstream("ok.txt").good() << "\\n"; }')
+        self.assertEqual(self.texte(evenements, "stdout"), "1\n")
+        evenements, _ = self.finir(premiere)
+        self.assertIn("arrêté", json.dumps(evenements, ensure_ascii=False))
 
     @unittest.skipUnless(os.geteuid() == 0, "le bac à sable par compte demande un serveur root")
     def test_bac_a_sable_root(self):

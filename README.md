@@ -608,11 +608,15 @@ ou depuis l'arborescence ouvre la page du notebook (`/cahier/<chemin>`).
   surlignent la ligne fautive, avec un indice pour les erreurs courantes. Le code
   et la dernière sortie de chaque cellule sont gardés pour le compte ; « ↺ Revenir
   au notebook » rend la version d'origine. Les cellules « ✍️ Ma réponse » se
-  remplissent dans la page (Markdown).
+  remplissent dans la page (Markdown, 20 000 caractères au plus), et le brouillon
+  est enregistré pendant la frappe.
 - **Exercices vérifiés** (`//@ verifier 1.3`) : « ✓ Vérifier » lance le
   programme sur les entrées de `corriges.json` et compare sa sortie à celle de la
   correction (« identique », « mêmes valeurs, présentation différente » ou
-  différence ligne par ligne) ; la réussite est notée. « ▶ Essayer avec mes
+  différence ligne par ligne) ; la réussite est notée. Quand les valeurs
+  attendues y sont mais avec des nombres en plus ou en moins, rien n'est noté :
+  la page montre la sortie du corrigé, à comparer soi-même. Un programme arrêté
+  pendant la vérification ne compte pas comme un échec. « ▶ Essayer avec mes
   saisies » le lance sans vérification. Les autres exercices se notent avec « ✓ Je
   l'ai réussi » / « ↻ À revoir » sous l'exercice (ou `//@ fait 1.2`, `//@ refaire 1.2`).
   « Reprendre une progression du tutoriel » (page de l'atelier) relit un
@@ -625,9 +629,10 @@ ou depuis l'arborescence ouvre la page du notebook (`/cahier/<chemin>`).
   en-têtes courants.
 - **Fichiers créés** : un programme lit et écrit dans un dossier propre au compte
   et au notebook (`fichiers_crees`), d'où il voit aussi le dossier du notebook
-  (`../images/…`). Les images `.png`/`.jpg` qu'il écrit s'affichent sous la
-  cellule ; les fichiers se téléchargent depuis le panneau de droite, « Vider »
-  les efface. « Télécharger avec mes réponses » rend un `.ipynb` avec son code et
+  (`../images/…`, en lecture seule, sans `corriges.json` ni `progression.json`).
+  Les images `.png`/`.jpg` qu'il écrit s'affichent sous la cellule ; les fichiers
+  se téléchargent depuis le panneau de droite (mis à jour après chaque
+  exécution), « Vider » les efface. « Télécharger avec mes réponses » rend un `.ipynb` avec son code et
   ses sorties, à rouvrir dans JupyterLab.
 - **Qui exécute** : les admins, et les comptes à qui un admin a donné le droit
   (« Autoriser le C++ » sur `/utilisateurs/`) ; les autres lisent les notebooks,
@@ -651,10 +656,13 @@ mise à jour : `migrate` (nouvelles tables des réponses et de la progression).
 serveur, d'où le droit réservé par défaut aux admins. Chaque programme tourne
 avec des limites (temps de calcul, mémoire, taille des fichiers, nombre de
 processus, sortie), sans variables d'environnement du serveur, et il est arrêté
-avec tout ce qu'il a lancé à la fin. Quand le serveur tourne en **root** (cas
+avec tout ce qu'il a lancé à la fin. La place prise par ses fichiers
+(`WIKI_CPP_QUOTA`) est contrôlée pendant qu'il tourne, et il n'écrit que dans
+`fichiers_crees`. Un compte ne lance qu'un programme à la fois. Quand le serveur tourne en **root** (cas
 habituel d'un conteneur Docker), chaque programme tourne sous un compte à part
 (`WIKI_CPP_UID` et suivants, un par place d'exécution) qui ne peut lire ni la
-base, ni la clé secrète, ni les fichiers des autres comptes ; avec
+base, ni la clé secrète, ni les fichiers des autres comptes ; une place n'est
+rendue qu'une fois tous les processus de son compte arrêtés ; avec
 `bubblewrap`, il ne voit pas non plus le dossier du projet et des données. Sans
 root ni `bubblewrap`, les programmes tournent sous le compte du serveur : les
 pages de l'atelier le signalent aux admins, et le droit ne doit alors être donné
