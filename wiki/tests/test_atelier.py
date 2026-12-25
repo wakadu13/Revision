@@ -1,8 +1,11 @@
 """Atelier C++ : notebooks du coffre (wiki/cahiers.py), pages et API (wiki/atelier_vues.py),
 exécution des cellules (wiki/atelier.py, wiki/atelier_moteur.py)."""
 
+import fcntl
+import functools
 import json
 import os
+import threading
 import stat
 import subprocess
 import tempfile
@@ -13,7 +16,7 @@ from unittest import mock
 
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Permission
-from django.test import TransactionTestCase, override_settings
+from django.test import Client, TransactionTestCase, override_settings
 from django.urls import reverse
 
 from wiki import atelier, atelier_moteur, cahiers
@@ -664,6 +667,97 @@ class ExecutionTests(TransactionTestCase):
                 atelier.rendre_compte(fd)
 
     @unittest.skipUnless(os.geteuid() == 0, "le bac à sable par compte demande un serveur root")
+    def test_attente_signalee_aux_autres_processus(self):
+        # Tous les comptes pris ailleurs : le programme signale qu'il attend (les autres
+        # processus lui cèdent la place), puis retire ce signal une fois sa place obtenue.
+        s = atelier.service()
+        comptes = range(s.uid_base, s.uid_base + s.places.qsize())
+        signaux = [s.verrous / f"{uid}.attente.{os.getpid()}" for uid in comptes]
+        pris = [atelier.prendre_compte(s.verrous, uid, attente=60) for uid in comptes]
+        try:
+            self.assertNotIn(None, pris)
+            url = self.demarrer('#include <iostream>\nint main() { std::cout << "ok\\n"; }')
+            limite = time.monotonic() + 10
+            while not any(f.exists() and VerrousTests.verrouille(f) for f in signaux) and time.monotonic() < limite:
+                time.sleep(0.05)
+            self.assertTrue(any(f.exists() and VerrousTests.verrouille(f) for f in signaux), "attente non signalée")
+        finally:
+            for fd in pris:
+                atelier.rendre_compte(fd)
+        evenements, _ = self.finir(url, secondes=60)
+        self.assertEqual(self.texte(evenements, "stdout"), "ok\n")
+        self.assertFalse(any(f.exists() for f in signaux), "signal d'attente jamais retiré")
+
+    @unittest.skipUnless(os.geteuid() == 0, "le bac à sable par compte demande un serveur root")
+    def test_essai_de_bubblewrap_remis_au_premier_programme(self):
+        # Au démarrage, tous les comptes sont pris par un autre processus : bubblewrap n'est
+        # pas essayé (jamais sans compte pris). Le premier programme l'essaie sous son compte ;
+        # un second, arrivé pendant l'essai, attend son résultat et passe lui aussi par bwrap.
+        # Des comptes à ce test (selon le pid) : les autres processus de tests lancés à côté
+        # ne les prennent pas pendant qu'il attend ses deux places.
+        base = 62000 + os.getpid() % 400 * 2
+        reglages = override_settings(WIKI_CPP_UID=base, WIKI_CPP_SIMULTANES=2)
+        reglages.enable()
+        self.addCleanup(reglages.disable)
+        verrous = atelier.dossier_verrous()
+        comptes = range(base, base + 2)
+        essais, vus, relache = [], [], threading.Event()
+        vrai_which = atelier.shutil.which
+
+        def essai(chemin, uid=None, gid=None):
+            essais.append((uid, atelier.prendre_compte(verrous, uid) is None))
+            relache.wait(120)
+            return True
+
+        def compiler_executer(ex, vault, at, *args):
+            vus.append((at.bac.uid, at.bac.bwrap))
+
+        pris = [atelier.prendre_compte(verrous, uid, attente=60) for uid in comptes]
+        try:
+            self.assertNotIn(None, pris)
+            with mock.patch.object(atelier.shutil, "which",
+                                   lambda nom, *a, **k: "/faux/bwrap" if nom == "bwrap" else vrai_which(nom, *a, **k)), \
+                    mock.patch.object(atelier, "traversable_par_tous", return_value=True), \
+                    mock.patch.object(atelier, "_essayer_bwrap", functools.partial(atelier._essayer_bwrap, attente=0.3)), \
+                    mock.patch.object(atelier_moteur, "bwrap_fonctionne", essai), \
+                    mock.patch.object(atelier, "_compiler_executer", compiler_executer), \
+                    mock.patch.object(atelier, "_garder"):
+                s = atelier.service()
+                self.assertEqual((s.atelier.bac.bwrap, s.bwrap_a_essayer, essais), (None, "/faux/bwrap", []))
+                autre = get_user_model().objects.create_user("eleve2", password="x", is_staff=True)
+                client2 = Client()
+                client2.force_login(autre)
+                urls = [self.demarrer("int main() {}")]
+                r = client2.post(reverse("wiki:atelier_executer"), json.dumps(
+                    {"chemin": "cpp/01-bases.ipynb", "cellule": "01-002", "source": "int main() {}"}),
+                    content_type="application/json")
+                self.assertEqual(r.status_code, 200, r.content)
+                urls.append(reverse("wiki:atelier_execution", args=[r.json()["id"]]))
+                for fd in pris:
+                    atelier.rendre_compte(fd)
+                pris = []
+                # L'essai a commencé et les deux programmes ont leur place : le second ne part pas avant la fin de l'essai.
+                limite = time.monotonic() + 60
+                while not (essais and s.places.qsize() == 0) and time.monotonic() < limite:
+                    time.sleep(0.02)
+                self.assertTrue(essais and s.places.qsize() == 0, (essais, s.places.qsize()))
+                time.sleep(0.3)
+                self.assertEqual(vus, [], "un programme est parti pendant l'essai de bubblewrap")
+                relache.set()
+                for client, url in ((self.client, urls[0]), (client2, urls[1])):
+                    limite = time.monotonic() + 60
+                    while not client.get(url).json()["fini"] and time.monotonic() < limite:
+                        time.sleep(0.05)
+        finally:
+            relache.set()
+            for fd in pris:
+                atelier.rendre_compte(fd)
+        self.assertEqual(len(essais), 1, essais)
+        self.assertTrue(essais[0][1], "essai sans compte pris")
+        self.assertEqual(sorted(b for _, b in vus), ["/faux/bwrap", "/faux/bwrap"], vus)
+        self.assertEqual(s.bwrap_a_essayer, None)
+
+    @unittest.skipUnless(os.geteuid() == 0, "le bac à sable par compte demande un serveur root")
     def test_compte_nettoye_seulement_sous_son_verrou(self):
         # Un compte n'est nettoyé (processus arrêtés, fichiers temporaires effacés) que pris
         # par ce processus : jamais celui qu'un autre processus vient de reprendre.
@@ -743,17 +837,42 @@ class VerrousTests(unittest.TestCase):
         # Personne n'attend : la place resert tout de suite.
         atelier._rendre(s, 0, 61000, atelier.prendre_compte(self.dossier, 61000))
         self.assertEqual(s.places.get_nowait(), 0)
+        # Seul un programme de ce processus attend : la place resert tout de suite aussi.
+        atelier.attendre_compte(self.dossier, 61000)
+        atelier.attendre_compte(self.dossier, 61000)
+        self.assertFalse(atelier.quelqu_un_attend(self.dossier, 61000))
+        atelier._rendre(s, 0, 61000, atelier.prendre_compte(self.dossier, 61000))
+        self.assertEqual(s.places.get_nowait(), 0)
+        # Les autres processus voient l'attente tant qu'un programme d'ici attend.
+        signal = self.dossier / f"61000.attente.{os.getpid()}"
+        atelier.fin_attente(self.dossier, 61000)
+        self.assertTrue(self.verrouille(signal))
+        atelier.fin_attente(self.dossier, 61000)
+        self.assertFalse(signal.exists())
         # Un programme d'un autre processus attend le compte : il a le temps de le prendre.
-        attente = atelier.attendre_compte(self.dossier, 61000)
+        autre = self.dossier / "61000.attente.1"
+        attente = os.open(autre, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(attente, fcntl.LOCK_SH)
         self.assertTrue(atelier.quelqu_un_attend(self.dossier, 61000))
         atelier._rendre(s, 0, 61000, atelier.prendre_compte(self.dossier, 61000))
         self.assertTrue(s.places.empty())
         fd = atelier.prendre_compte(self.dossier, 61000)
         self.assertIsNotNone(fd)  # l'autre processus le prend
-        atelier.rendre_compte(attente)
-        self.assertFalse(atelier.quelqu_un_attend(self.dossier, 61000))
+        os.close(attente)
+        self.assertFalse(atelier.quelqu_un_attend(self.dossier, 61000))  # fichier resté, mais plus verrouillé
         self.assertEqual(s.places.get(timeout=atelier.CEDER + 2), 0)
         atelier.rendre_compte(fd)
+
+    @staticmethod
+    def verrouille(chemin):
+        fd = os.open(chemin, os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return False
+        except BlockingIOError:
+            return True
+        finally:
+            os.close(fd)
 
     def test_essai_de_bubblewrap_toujours_sous_un_compte_pris(self):
         vus = []
@@ -772,7 +891,14 @@ class VerrousTests(unittest.TestCase):
             atelier.rendre_compte(pris[1])
             self.assertTrue(atelier._essayer_bwrap("/bin/bwrap", self.dossier, 61000))
             self.assertEqual(vus, [(61001, True)])
-            # Essai remis au premier programme, sous le compte qu'il a pris.
+            # Essai remis au premier programme, sous le compte qu'il a pris ; il échoue alors
+            # que bubblewrap est exigé : les administrateurs sont prévenus.
+            s = atelier.Service(atelier=atelier_moteur.Atelier(compilateur=None), bwrap_a_essayer="/bin/bwrap",
+                                bwrap_exige=True)
+            with mock.patch.object(atelier_moteur, "bwrap_fonctionne", return_value=False):
+                atelier._essai_differe(s, 61001)
+            self.assertIsNone(s.atelier.bac.bwrap)
+            self.assertIn("WIKI_CPP_BWRAP=1", s.avertissement)
             s = atelier.Service(atelier=atelier_moteur.Atelier(compilateur=None), bwrap_a_essayer="/bin/bwrap")
             programme = atelier.prendre_compte(self.dossier, 61001)
             atelier._essai_differe(s, 61001)

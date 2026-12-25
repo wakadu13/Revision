@@ -153,24 +153,59 @@ def rendre_compte(fd):
         os.close(fd)
 
 
+# Attentes de ce processus : un fichier <uid>.attente.<pid> par compte attendu, verrouillé
+# (partagé) tant qu'un de ses programmes attend ce compte. Un par processus, pour que les
+# programmes d'ici qui attendent ne retiennent pas les places rendues ici.
+_attentes = {}  # (pid, dossier, uid) -> [descripteur, programmes qui attendent]
+_verrou_attentes = threading.Lock()
+
+
 def attendre_compte(dossier, uid):
-    """Signale aux autres processus qu'un programme d'ici attend le compte ``uid`` (pris
-    ailleurs) : descripteur à rendre (``rendre_compte``) dès qu'une place est obtenue."""
-    fd = _ouvrir_verrou(dossier, f"{uid}.attente")
-    fcntl.flock(fd, fcntl.LOCK_SH)
-    return fd
+    """Signale aux autres processus du wiki qu'un programme d'ici attend le compte ``uid``
+    (pris ailleurs). ``fin_attente`` dès qu'il a une place."""
+    cle = (os.getpid(), str(dossier), uid)
+    with _verrou_attentes:
+        a = _attentes.get(cle)
+        if a is None:
+            fd = _ouvrir_verrou(dossier, f"{uid}.attente.{cle[0]}")
+            fcntl.flock(fd, fcntl.LOCK_SH)
+            a = _attentes[cle] = [fd, 0]
+        a[1] += 1
+
+
+def fin_attente(dossier, uid):
+    cle = (os.getpid(), str(dossier), uid)
+    with _verrou_attentes:
+        a = _attentes.get(cle)
+        if a is None:
+            return
+        a[1] -= 1
+        if a[1] <= 0:
+            del _attentes[cle]
+            try:
+                os.unlink(Path(dossier) / f"{uid}.attente.{cle[0]}")
+            except OSError:
+                pass
+            os.close(a[0])
 
 
 def quelqu_un_attend(dossier, uid):
-    """Un programme d'un autre processus attend-il le compte ``uid`` (``attendre_compte``) ?"""
-    fd = _ouvrir_verrou(dossier, f"{uid}.attente")
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return False
-    except BlockingIOError:
-        return True
-    finally:
-        os.close(fd)
+    """Un programme d'un autre processus du wiki attend-il le compte ``uid`` ?"""
+    prefixe, moi = f"{uid}.attente.", f"{uid}.attente.{os.getpid()}"
+    with os.scandir(dossier) as entrees:
+        noms = [e.name for e in entrees if e.name.startswith(prefixe) and e.name != moi]
+    for nom in noms:
+        try:
+            fd = os.open(Path(dossier) / nom, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError:
+            continue
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # libre : processus parti (ou plus en attente)
+        except BlockingIOError:
+            return True
+        finally:
+            os.close(fd)
+    return False
 
 
 def _essayer_bwrap(chemin, verrous, uid_base, attente=2.0):
@@ -199,13 +234,18 @@ def _essai_differe(s, uid):
     """Essai de bubblewrap remis au premier programme (comptes tous pris au démarrage) :
     sous le compte que ce programme vient de prendre, avant qu'il ne tourne."""
     with s.verrou_bwrap:
-        chemin, s.bwrap_a_essayer = s.bwrap_a_essayer, None
+        chemin = s.bwrap_a_essayer
         if chemin is None:
             return
-        if moteur.bwrap_fonctionne(chemin, uid, uid):
-            s.atelier = dataclasses.replace(s.atelier, bac=dataclasses.replace(s.atelier.bac, bwrap=chemin))
-        elif s.bwrap_exige:
-            s.avertissement = f"bubblewrap demandé (WIKI_CPP_BWRAP=1) mais inutilisable ici. {s.avertissement}".strip()
+        try:
+            if moteur.bwrap_fonctionne(chemin, uid, uid):
+                s.atelier = dataclasses.replace(s.atelier, bac=dataclasses.replace(s.atelier.bac, bwrap=chemin))
+            elif s.bwrap_exige:
+                s.avertissement = f"bubblewrap demandé (WIKI_CPP_BWRAP=1) mais inutilisable ici. {s.avertissement}".strip()
+        finally:
+            # Seulement maintenant : un programme qui arrive pendant l'essai l'attend (verrou),
+            # puis part avec l'atelier à jour.
+            s.bwrap_a_essayer = None
 
 
 def traversable_par_tous(chemin):
@@ -766,7 +806,7 @@ def _prendre_place(s, ex):
     """Attend une place libre (WIKI_CPP_SIMULTANES programmes à la fois) dont le compte du
     bac à sable n'est pas pris par un autre processus du wiki. Faux : arrêt ou trop d'attente."""
     limite = time.monotonic() + ATTENTE_PLACE
-    attentes = {}  # comptes pris ailleurs que ce programme attend (vus par quelqu_un_attend)
+    attentes = set()  # comptes pris ailleurs que ce programme attend (vus par quelqu_un_attend)
     try:
         while ex.place is None:
             if ex.arret.is_set():
@@ -784,7 +824,8 @@ def _prendre_place(s, ex):
                 try:
                     ex.verrou = prendre_compte(s.verrous, uid)
                     if ex.verrou is None and uid not in attentes:
-                        attentes[uid] = attendre_compte(s.verrous, uid)
+                        attendre_compte(s.verrous, uid)
+                        attentes.add(uid)
                 except OSError:
                     s.places.put(place)
                     raise
@@ -795,8 +836,8 @@ def _prendre_place(s, ex):
             ex.place = place
         return True
     finally:
-        for fd in attentes.values():
-            rendre_compte(fd)
+        for uid in attentes:
+            fin_attente(s.verrous, uid)
 
 
 def _deroulement(s, ex, user, vault):
