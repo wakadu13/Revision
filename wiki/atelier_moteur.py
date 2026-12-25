@@ -449,7 +449,7 @@ def nettoyer_temporaires(uid):
     (sans bubblewrap, le programme y écrit) : rien ne passe d'un compte de l'atelier à l'autre.
 
     À n'appeler qu'une fois ``nettoyer_compte`` réussi (plus aucun processus du compte)."""
-    for racine in ("/tmp", "/var/tmp", "/dev/shm"):
+    for racine in ("/tmp", "/var/tmp", "/dev/shm", "/run/lock"):
         try:
             entrees = list(os.scandir(racine))
         except OSError:

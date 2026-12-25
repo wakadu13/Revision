@@ -4,6 +4,7 @@ exécution des cellules (wiki/atelier.py, wiki/atelier_moteur.py)."""
 import json
 import os
 import stat
+import subprocess
 import tempfile
 import time
 import unittest
@@ -626,22 +627,31 @@ class ExecutionTests(TransactionTestCase):
 
     @unittest.skipUnless(os.geteuid() == 0, "le bac à sable par compte demande un serveur root")
     def test_compte_pris_par_un_autre_processus(self):
-        # Un autre processus du wiki de la machine (second serveur, tests lancés à côté) a pris
-        # le premier compte : le programme tourne sous le suivant, sans le gêner.
+        # Un autre processus du wiki (second serveur, tests lancés à côté) a pris le premier
+        # compte et y fait tourner un programme : le nôtre tourne sous un autre compte, sans
+        # arrêter le sien.
         s = atelier.service()
         comptes = range(s.uid_base, s.uid_base + s.places.qsize())
         pris = atelier.prendre_compte(s.verrous, comptes[0], attente=60)
         self.assertIsNotNone(pris)
+        autre = None
         try:
+            autre = subprocess.Popen(["sleep", "60"], user=comptes[0], group=comptes[0], extra_groups=[],
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             evenements, _ = self.lancer('#include <iostream>\n#include <unistd.h>\n'
                                         'int main() { std::cout << getuid() << "\\n"; }')
-            self.assertEqual(self.texte(evenements, "stdout"), f"{comptes[1]}\n")
+            self.assertIn(int(self.texte(evenements, "stdout")), comptes[1:])
+            self.assertIsNone(autre.poll(), "le programme de l'autre processus a été arrêté")
         finally:
+            if autre is not None:
+                autre.kill()
+                autre.wait()
             atelier.rendre_compte(pris)
-        # Le compte est rendu à la fin du programme.
-        libre = atelier.prendre_compte(s.verrous, comptes[1], attente=10)
-        self.assertIsNotNone(libre)
-        atelier.rendre_compte(libre)
+        # Ce processus a rendu toutes ses places (une place n'est rendue qu'avec son compte).
+        limite = time.monotonic() + 10
+        while s.places.qsize() < len(comptes) and time.monotonic() < limite:
+            time.sleep(0.05)
+        self.assertEqual(s.places.qsize(), len(comptes))
         # Tous les comptes pris ailleurs : le programme attend, puis renonce.
         pris = [atelier.prendre_compte(s.verrous, uid, attente=60) for uid in comptes]
         try:
@@ -652,6 +662,32 @@ class ExecutionTests(TransactionTestCase):
         finally:
             for fd in pris:
                 atelier.rendre_compte(fd)
+
+    @unittest.skipUnless(os.geteuid() == 0, "le bac à sable par compte demande un serveur root")
+    def test_compte_nettoye_seulement_sous_son_verrou(self):
+        # Un compte n'est nettoyé (processus arrêtés, fichiers temporaires effacés) que pris
+        # par ce processus : jamais celui qu'un autre processus vient de reprendre.
+        s = atelier.service()
+        libres = []
+
+        def sous_verrou(vrai):
+            def appel(uid, *args, **kwargs):
+                fd = atelier.prendre_compte(s.verrous, uid)
+                if fd is not None:
+                    libres.append((vrai.__name__, uid))
+                    atelier.rendre_compte(fd)
+                return vrai(uid, *args, **kwargs)
+            return appel
+
+        with mock.patch.object(atelier_moteur, "nettoyer_compte", sous_verrou(atelier_moteur.nettoyer_compte)), \
+                mock.patch.object(atelier_moteur, "nettoyer_temporaires", sous_verrou(atelier_moteur.nettoyer_temporaires)):
+            evenements, _ = self.lancer('#include <iostream>\nint main() { std::cout << "ok\\n"; }')
+            self.assertEqual(self.texte(evenements, "stdout"), "ok\n")
+            url = self.demarrer("#include <unistd.h>\nint main() { for (;;) pause(); }")
+            self.attendre_execution(url)
+            self.client.post(url + "arreter/")
+            self.finir(url)
+        self.assertEqual(libres, [])
 
 
 class VerrousTests(unittest.TestCase):
@@ -689,3 +725,59 @@ class VerrousTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(suivant.stat().st_mode), 0o700)
         with mock.patch.object(atelier, "VERROUS", (lien,)), self.assertRaises(OSError):
             atelier.dossier_verrous()
+
+    def test_message_sans_dossier_sur(self):
+        autre = self.dossier / "fichier"
+        autre.write_text("x")
+        with mock.patch.object(atelier, "VERROUS", (autre / "sous", self.dossier / "lien")):
+            (self.dossier / "lien").symlink_to(self.dossier)
+            with self.assertRaises(OSError) as e:
+                atelier.dossier_verrous()
+        message = str(e.exception)
+        self.assertIn(str(autre / "sous"), message)
+        self.assertIn("n'est pas un dossier", message)
+
+    def test_place_cedee_a_un_autre_processus_qui_attend(self):
+        import queue as files
+        s = atelier.Service(verrous=self.dossier, uid_base=61000, places=files.Queue())
+        # Personne n'attend : la place resert tout de suite.
+        atelier._rendre(s, 0, 61000, atelier.prendre_compte(self.dossier, 61000))
+        self.assertEqual(s.places.get_nowait(), 0)
+        # Un programme d'un autre processus attend le compte : il a le temps de le prendre.
+        attente = atelier.attendre_compte(self.dossier, 61000)
+        self.assertTrue(atelier.quelqu_un_attend(self.dossier, 61000))
+        atelier._rendre(s, 0, 61000, atelier.prendre_compte(self.dossier, 61000))
+        self.assertTrue(s.places.empty())
+        fd = atelier.prendre_compte(self.dossier, 61000)
+        self.assertIsNotNone(fd)  # l'autre processus le prend
+        atelier.rendre_compte(attente)
+        self.assertFalse(atelier.quelqu_un_attend(self.dossier, 61000))
+        self.assertEqual(s.places.get(timeout=atelier.CEDER + 2), 0)
+        atelier.rendre_compte(fd)
+
+    def test_essai_de_bubblewrap_toujours_sous_un_compte_pris(self):
+        vus = []
+
+        def essai(chemin, uid=None, gid=None):
+            vus.append((uid, atelier.prendre_compte(self.dossier, uid) is None))
+            return True
+
+        with mock.patch.object(atelier_moteur, "bwrap_fonctionne", essai), \
+                mock.patch.object(atelier_moteur, "nettoyer_compte", return_value=True), \
+                override_settings(WIKI_CPP_SIMULTANES=2):
+            pris = [atelier.prendre_compte(self.dossier, uid) for uid in (61000, 61001)]
+            # Tous les comptes pris ailleurs : pas d'essai (ni sans compte), il est remis.
+            self.assertIsNone(atelier._essayer_bwrap("/bin/bwrap", self.dossier, 61000, attente=0.3))
+            self.assertEqual(vus, [])
+            atelier.rendre_compte(pris[1])
+            self.assertTrue(atelier._essayer_bwrap("/bin/bwrap", self.dossier, 61000))
+            self.assertEqual(vus, [(61001, True)])
+            # Essai remis au premier programme, sous le compte qu'il a pris.
+            s = atelier.Service(atelier=atelier_moteur.Atelier(compilateur=None), bwrap_a_essayer="/bin/bwrap")
+            programme = atelier.prendre_compte(self.dossier, 61001)
+            atelier._essai_differe(s, 61001)
+            atelier._essai_differe(s, 61001)  # une seule fois
+            self.assertEqual(vus[1:], [(61001, True)])
+            self.assertEqual((s.atelier.bac.bwrap, s.bwrap_a_essayer), ("/bin/bwrap", None))
+            atelier.rendre_compte(programme)
+            atelier.rendre_compte(pris[0])

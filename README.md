@@ -665,10 +665,14 @@ avec tout ce qu'il a lancé à la fin. La place prise par ses fichiers
 habituel d'un conteneur Docker), chaque programme tourne sous un compte à part
 (`WIKI_CPP_UID` et suivants, un par place d'exécution) qui ne peut lire ni la
 base, ni la clé secrète, ni les fichiers des autres comptes ; une place n'est
-rendue qu'une fois tous les processus de son compte arrêtés. Chaque compte n'est
-pris que par un programme à la fois sur toute la machine, même par deux
-processus du wiki (un second serveur, les tests lancés à côté) : verrous dans
-`/run/wiki-atelier/`. Avec
+rendue qu'une fois tous les processus de son compte arrêtés. Chaque compte ne
+sert qu'à un programme à la fois, même entre deux processus du wiki du même
+système (un second serveur, les tests lancés à côté) : verrous dans
+`/run/wiki-atelier/` (à défaut `/dev/shm/wiki-atelier-verrous/` ou
+`/tmp/wiki-atelier-verrous/`). Les verrous ne passent pas d'un conteneur à
+l'autre : deux conteneurs sur une même machine, ou un wiki lancé en root sur
+l'hôte à côté du conteneur, doivent avoir chacun leur `WIKI_CPP_UID` (par
+exemple `61000` et `62000`). Avec
 `bubblewrap`, il ne voit pas non plus le dossier du projet et des données. Sans
 root ni `bubblewrap`, les programmes tournent sous le compte du serveur : les
 pages de l'atelier le signalent aux admins, et le droit ne doit alors être donné

@@ -52,9 +52,11 @@ ATTENTE_PRECEDENTE = 60  # s d'attente au plus de la fin du programme précéden
 LIENS_MAX = 500  # éléments du dossier du notebook visibles depuis l'espace de travail
 # Jamais visibles depuis l'espace de travail : les corrigés et la progression du tutoriel.
 CACHES = {"corriges.json", "progression.json", "fichiers_crees"}
-# Verrous des comptes du bac à sable, communs à tous les processus du wiki de la machine
-# (le premier dossier utilisable ; à root seul).
-VERROUS = (Path("/run/wiki-atelier"), Path(tempfile.gettempdir()) / "wiki-atelier-verrous")
+# Verrous des comptes du bac à sable, communs aux processus du wiki d'un même système
+# (même /run ; dans Docker, un même conteneur) : le premier dossier utilisable, à root
+# seul. Chemins fixes, qui ne dépendent pas de TMPDIR.
+VERROUS = (Path("/run/wiki-atelier"), Path("/dev/shm/wiki-atelier-verrous"), Path("/tmp/wiki-atelier-verrous"))
+CEDER = 0.5  # s : une place rendue attend avant de resservir ici quand un autre processus attend son compte
 
 
 # --- Service : compilateur, bac à sable, places --------------------------------
@@ -67,6 +69,9 @@ class Service:
     dossier: Path | None = None
     uid_base: int | None = None  # comptes sans droits (serveur root)
     verrous: Path | None = None  # dossier des verrous de ces comptes
+    bwrap_a_essayer: str | None = None  # bubblewrap à essayer au premier programme (comptes pris au démarrage)
+    bwrap_exige: bool = False  # WIKI_CPP_BWRAP=1
+    verrou_bwrap: threading.Lock = dataclasses.field(default_factory=threading.Lock)
     places: queue.Queue = dataclasses.field(default_factory=queue.Queue)
 
     @property
@@ -98,30 +103,39 @@ def reinitialiser():
     moteur.trouver_compilateur.cache_clear()
 
 
-# Un compte du bac à sable ne sert qu'à un programme à la fois sur toute la machine, même
+# Un compte du bac à sable ne sert qu'à un programme à la fois dans tout le système, même
 # entre deux processus du wiki (un second serveur, des tests lancés à côté) : sinon le
 # nettoyage du compte (kill(-1), fichiers temporaires) arrêterait et effacerait le
 # programme de l'autre processus.
 
 def dossier_verrous():
-    """Dossier des verrous des comptes : à root seul, commun aux processus de la machine."""
+    """Dossier des verrous des comptes : à root seul, commun aux processus du système."""
+    raisons = []
     for d in VERROUS:
         try:
             d.mkdir(mode=0o700, exist_ok=True)
             s = d.lstat()
-            if stat.S_ISDIR(s.st_mode) and s.st_uid == os.geteuid():
+            if not stat.S_ISDIR(s.st_mode):
+                raisons.append(f"{d} n'est pas un dossier")
+            elif s.st_uid != os.geteuid():
+                raisons.append(f"{d} appartient au compte {s.st_uid} (à supprimer)")
+            else:
                 os.chmod(d, 0o700)
                 return d
-        except OSError:
-            continue
-    raise OSError(f"aucun dossier sûr pour les verrous des comptes du bac à sable ({VERROUS[0]})")
+        except OSError as e:
+            raisons.append(f"{d} : {e.strerror or e}")
+    raise OSError("aucun dossier sûr pour les verrous des comptes du bac à sable (" + " ; ".join(raisons) + ")")
+
+
+def _ouvrir_verrou(dossier, nom):
+    return os.open(dossier / nom, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
 
 
 def prendre_compte(dossier, uid, attente=0.0):
     """Prend le compte ``uid`` pour un programme : descripteur à rendre avec
     ``rendre_compte``, ou None si le compte reste pris (par ce processus ou un autre)
     pendant ``attente`` secondes. Un processus qui meurt rend ses comptes."""
-    fd = os.open(dossier / f"{uid}.verrou", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    fd = _ouvrir_verrou(dossier, f"{uid}.verrou")
     fin = time.monotonic() + attente
     while True:
         try:
@@ -139,22 +153,59 @@ def rendre_compte(fd):
         os.close(fd)
 
 
-def _bwrap_fonctionne(chemin, verrous, uid_base):
-    """bubblewrap marche-t-il sous un compte du bac à sable ? Le compte est pris le temps de
-    l'essai, pour qu'un autre processus du wiki ne l'arrête pas en nettoyant ce compte."""
+def attendre_compte(dossier, uid):
+    """Signale aux autres processus qu'un programme d'ici attend le compte ``uid`` (pris
+    ailleurs) : descripteur à rendre (``rendre_compte``) dès qu'une place est obtenue."""
+    fd = _ouvrir_verrou(dossier, f"{uid}.attente")
+    fcntl.flock(fd, fcntl.LOCK_SH)
+    return fd
+
+
+def quelqu_un_attend(dossier, uid):
+    """Un programme d'un autre processus attend-il le compte ``uid`` (``attendre_compte``) ?"""
+    fd = _ouvrir_verrou(dossier, f"{uid}.attente")
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return False
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
+
+
+def _essayer_bwrap(chemin, verrous, uid_base, attente=2.0):
+    """bubblewrap marche-t-il sous un compte du bac à sable ? None : pas essayé, tous les
+    comptes restant pris par un autre processus du wiki. L'essai se fait toujours sous un
+    compte pris (nettoyé avant) : le nettoyage d'un autre processus ne peut pas le couper."""
     if uid_base is None:
         return moteur.bwrap_fonctionne(chemin)
-    fin = time.monotonic() + 30
-    while time.monotonic() < fin:
+    fin = time.monotonic() + attente
+    while True:
         for uid in range(uid_base, uid_base + max(1, settings.WIKI_CPP_SIMULTANES)):
             verrou = prendre_compte(verrous, uid)
-            if verrou is not None:
-                try:
+            if verrou is None:
+                continue
+            try:
+                if moteur.nettoyer_compte(uid):
                     return moteur.bwrap_fonctionne(chemin, uid, uid)
-                finally:
-                    rendre_compte(verrou)
-        time.sleep(0.2)
-    return moteur.bwrap_fonctionne(chemin, uid_base, uid_base)  # tous pris : essai sans verrou
+            finally:
+                rendre_compte(verrou)
+        if time.monotonic() >= fin:
+            return None
+        time.sleep(0.1)
+
+
+def _essai_differe(s, uid):
+    """Essai de bubblewrap remis au premier programme (comptes tous pris au démarrage) :
+    sous le compte que ce programme vient de prendre, avant qu'il ne tourne."""
+    with s.verrou_bwrap:
+        chemin, s.bwrap_a_essayer = s.bwrap_a_essayer, None
+        if chemin is None:
+            return
+        if moteur.bwrap_fonctionne(chemin, uid, uid):
+            s.atelier = dataclasses.replace(s.atelier, bac=dataclasses.replace(s.atelier.bac, bwrap=chemin))
+        elif s.bwrap_exige:
+            s.avertissement = f"bubblewrap demandé (WIKI_CPP_BWRAP=1) mais inutilisable ici. {s.avertissement}".strip()
 
 
 def traversable_par_tous(chemin):
@@ -213,13 +264,17 @@ def _creer():
     pre.mkdir(parents=True, exist_ok=True)
     os.chmod(pre, 0o755)
 
-    bwrap, avertissement = None, ""
+    bwrap, avertissement, a_essayer = None, "", None
     choix = settings.WIKI_CPP_BWRAP.strip().lower()
+    exige = choix in ("1", "oui", "true", "yes", "on")
     if choix not in ("0", "non", "false", "no", "off"):
         chemin = shutil.which("bwrap")
-        if chemin and traversable_par_tous(dossier) and _bwrap_fonctionne(chemin, verrous, uid_base):
+        essai = _essayer_bwrap(chemin, verrous, uid_base) if chemin and traversable_par_tous(dossier) else False
+        if essai is None:
+            a_essayer = chemin
+        elif essai:
             bwrap = chemin
-        elif choix in ("1", "oui", "true", "yes", "on"):
+        elif exige:
             avertissement = "bubblewrap demandé (WIKI_CPP_BWRAP=1) mais inutilisable ici. "
     # Cachés au programme par bubblewrap : données du wiki (base, autres comptes) et projet.
     gardes = [Path(compilateur.chemin).resolve(), *(Path(p).resolve() for p in [os.environ.get("CONDA_PREFIX")] if p)]
@@ -231,7 +286,7 @@ def _creer():
     bac = moteur.Bac(memoire_programme=settings.WIKI_CPP_MEMOIRE << 20, bwrap=bwrap, masques=masques)
     precompile = moteur.Precompile(pre) if settings.WIKI_CPP_PRECOMPILE else None
     s = Service(atelier=moteur.Atelier(compilateur, bac, precompile, secours), avertissement=avertissement.strip(),
-                dossier=dossier, uid_base=uid_base, verrous=verrous)
+                dossier=dossier, uid_base=uid_base, verrous=verrous, bwrap_a_essayer=a_essayer, bwrap_exige=exige)
     for i in range(max(1, settings.WIKI_CPP_SIMULTANES)):
         s.places.put(i)
     return s
@@ -472,7 +527,7 @@ class Execution:
         self.debut = time.monotonic()
         self.debut_date = timezone.now()
         self.place = None
-        self.verrou = None  # compte du bac à sable de la place, pris sur toute la machine
+        self.verrou = None  # compte du bac à sable de la place, réservé aux autres processus
         self.interactif = True  # faux : le programme lit les saisies du corrigé ou de //@ entree
         self.termine = threading.Event()  # tout est fini, place rendue
         self.precedentes = []  # exécutions du compte arrêtées pour lancer celle-ci
@@ -633,8 +688,7 @@ def _rendre_place(s, ex):
     uid = s.uid_base + place
     if moteur.nettoyer_compte(uid):
         moteur.nettoyer_temporaires(uid)
-        rendre_compte(verrou)
-        s.places.put(place)
+        _rendre(s, place, uid, verrou)
         return
     log.error("Atelier C++ : des processus du compte %s survivent ; place %s mise de côté", uid, place)
 
@@ -643,13 +697,28 @@ def _rendre_place(s, ex):
             time.sleep(10)
             if moteur.nettoyer_compte(uid):
                 moteur.nettoyer_temporaires(uid)
-                rendre_compte(verrou)
-                s.places.put(place)
+                _rendre(s, place, uid, verrou)
                 log.warning("Atelier C++ : place %s rendue", place)
                 return
         log.error("Atelier C++ : place %s perdue jusqu'au redémarrage du serveur", place)
 
     threading.Thread(target=plus_tard, daemon=True, name="atelier-place").start()
+
+
+def _rendre(s, place, uid, verrou):
+    """Rend le compte, puis la place. Si un programme d'un autre processus du wiki attend ce
+    compte, la place ne resert ici qu'après un instant : il a le temps de le prendre."""
+    rendre_compte(verrou)
+    try:
+        attend = quelqu_un_attend(s.verrous, uid)
+    except OSError:
+        attend = False
+    if attend:
+        t = threading.Timer(CEDER, s.places.put, args=(place,))
+        t.daemon = True
+        t.start()
+    else:
+        s.places.put(place)
 
 
 def _garder(ex):
@@ -693,6 +762,43 @@ def _attendre_precedentes(ex):
     return True
 
 
+def _prendre_place(s, ex):
+    """Attend une place libre (WIKI_CPP_SIMULTANES programmes à la fois) dont le compte du
+    bac à sable n'est pas pris par un autre processus du wiki. Faux : arrêt ou trop d'attente."""
+    limite = time.monotonic() + ATTENTE_PLACE
+    attentes = {}  # comptes pris ailleurs que ce programme attend (vus par quelqu_un_attend)
+    try:
+        while ex.place is None:
+            if ex.arret.is_set():
+                ex.erreur("Arrêt", "Programme arrêté à ta demande.")
+                return False
+            if time.monotonic() > limite:
+                ex.erreur("Serveur occupé", "D'autres programmes tournent : réessaie dans un instant.")
+                return False
+            try:
+                place = s.places.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if s.uid_base is not None:
+                uid = s.uid_base + place
+                try:
+                    ex.verrou = prendre_compte(s.verrous, uid)
+                    if ex.verrou is None and uid not in attentes:
+                        attentes[uid] = attendre_compte(s.verrous, uid)
+                except OSError:
+                    s.places.put(place)
+                    raise
+                if ex.verrou is None:  # compte pris par un autre processus du wiki : une autre place
+                    s.places.put(place)
+                    ex.arret.wait(0.1)
+                    continue
+            ex.place = place
+        return True
+    finally:
+        for fd in attentes.values():
+            rendre_compte(fd)
+
+
 def _deroulement(s, ex, user, vault):
     cellule = moteur.analyser(ex.source, temps_max=settings.WIKI_CPP_TEMPS_MAX)
     if ex.libre:
@@ -712,36 +818,16 @@ def _deroulement(s, ex, user, vault):
         ex.ecrire("stdout", "🪟 Pas de fenêtre sur le site : le programme tourne hors écran, "
                             "la capture de la fenêtre s'affiche ici.\n")
 
-    # Une place libre (WIKI_CPP_SIMULTANES programmes à la fois).
-    limite = time.monotonic() + ATTENTE_PLACE
-    while ex.place is None:
-        if ex.arret.is_set():
-            ex.erreur("Arrêt", "Programme arrêté à ta demande.")
-            return
-        if time.monotonic() > limite:
-            ex.erreur("Serveur occupé", "D'autres programmes tournent : réessaie dans un instant.")
-            return
-        try:
-            place = s.places.get(timeout=0.5)
-        except queue.Empty:
-            continue
-        if s.uid_base is not None:
-            try:
-                ex.verrou = prendre_compte(s.verrous, s.uid_base + place)
-            except OSError:
-                s.places.put(place)
-                raise
-            if ex.verrou is None:  # compte pris par un autre processus du wiki : une autre place
-                s.places.put(place)
-                ex.arret.wait(0.2)
-                continue
-        ex.place = place
+    if not _prendre_place(s, ex):
+        return
 
     ex.etat = "compilation"
     uid = s.uid_base + ex.place if s.uid_base is not None else None
     if uid is not None and not moteur.nettoyer_compte(uid):
         ex.erreur("Serveur occupé", "Réessaie dans un instant.")
         return
+    if uid is not None and s.bwrap_a_essayer:
+        _essai_differe(s, uid)
     atelier = dataclasses.replace(s.atelier, bac=dataclasses.replace(s.atelier.bac, uid=uid, gid=uid, arret=ex.arret))
     espace, cwd = preparer_espace(user, ex.cahier, vault)
     quota = settings.WIKI_CPP_QUOTA << 20
