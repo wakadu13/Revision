@@ -14,6 +14,7 @@ notebook (images/, en-têtes...), comme dans le tutoriel et les TD.
 
 import base64
 import dataclasses
+import fcntl
 import hashlib
 import logging
 import os
@@ -51,6 +52,9 @@ ATTENTE_PRECEDENTE = 60  # s d'attente au plus de la fin du programme précéden
 LIENS_MAX = 500  # éléments du dossier du notebook visibles depuis l'espace de travail
 # Jamais visibles depuis l'espace de travail : les corrigés et la progression du tutoriel.
 CACHES = {"corriges.json", "progression.json", "fichiers_crees"}
+# Verrous des comptes du bac à sable, communs à tous les processus du wiki de la machine
+# (le premier dossier utilisable ; à root seul).
+VERROUS = (Path("/run/wiki-atelier"), Path(tempfile.gettempdir()) / "wiki-atelier-verrous")
 
 
 # --- Service : compilateur, bac à sable, places --------------------------------
@@ -62,6 +66,7 @@ class Service:
     avertissement: str = ""  # isolement réduit
     dossier: Path | None = None
     uid_base: int | None = None  # comptes sans droits (serveur root)
+    verrous: Path | None = None  # dossier des verrous de ces comptes
     places: queue.Queue = dataclasses.field(default_factory=queue.Queue)
 
     @property
@@ -91,6 +96,65 @@ def reinitialiser():
     with _verrou_service:
         _service = None
     moteur.trouver_compilateur.cache_clear()
+
+
+# Un compte du bac à sable ne sert qu'à un programme à la fois sur toute la machine, même
+# entre deux processus du wiki (un second serveur, des tests lancés à côté) : sinon le
+# nettoyage du compte (kill(-1), fichiers temporaires) arrêterait et effacerait le
+# programme de l'autre processus.
+
+def dossier_verrous():
+    """Dossier des verrous des comptes : à root seul, commun aux processus de la machine."""
+    for d in VERROUS:
+        try:
+            d.mkdir(mode=0o700, exist_ok=True)
+            s = d.lstat()
+            if stat.S_ISDIR(s.st_mode) and s.st_uid == os.geteuid():
+                os.chmod(d, 0o700)
+                return d
+        except OSError:
+            continue
+    raise OSError(f"aucun dossier sûr pour les verrous des comptes du bac à sable ({VERROUS[0]})")
+
+
+def prendre_compte(dossier, uid, attente=0.0):
+    """Prend le compte ``uid`` pour un programme : descripteur à rendre avec
+    ``rendre_compte``, ou None si le compte reste pris (par ce processus ou un autre)
+    pendant ``attente`` secondes. Un processus qui meurt rend ses comptes."""
+    fd = os.open(dossier / f"{uid}.verrou", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    fin = time.monotonic() + attente
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except BlockingIOError:
+            if time.monotonic() >= fin:
+                os.close(fd)
+                return None
+            time.sleep(0.1)
+
+
+def rendre_compte(fd):
+    if fd is not None:
+        os.close(fd)
+
+
+def _bwrap_fonctionne(chemin, verrous, uid_base):
+    """bubblewrap marche-t-il sous un compte du bac à sable ? Le compte est pris le temps de
+    l'essai, pour qu'un autre processus du wiki ne l'arrête pas en nettoyant ce compte."""
+    if uid_base is None:
+        return moteur.bwrap_fonctionne(chemin)
+    fin = time.monotonic() + 30
+    while time.monotonic() < fin:
+        for uid in range(uid_base, uid_base + max(1, settings.WIKI_CPP_SIMULTANES)):
+            verrou = prendre_compte(verrous, uid)
+            if verrou is not None:
+                try:
+                    return moteur.bwrap_fonctionne(chemin, uid, uid)
+                finally:
+                    rendre_compte(verrou)
+        time.sleep(0.2)
+    return moteur.bwrap_fonctionne(chemin, uid_base, uid_base)  # tous pris : essai sans verrou
 
 
 def traversable_par_tous(chemin):
@@ -140,6 +204,7 @@ def _creer():
     for d in (dossier, dossier / "comptes"):
         d.mkdir(parents=True, exist_ok=True)
         os.chmod(d, 0o711)  # traversable, pas listable
+    verrous = dossier_verrous() if root else None
     if root:
         proteger_donnees()
     # L'en-tête précompilé est lu par les comptes du bac à sable.
@@ -152,7 +217,7 @@ def _creer():
     choix = settings.WIKI_CPP_BWRAP.strip().lower()
     if choix not in ("0", "non", "false", "no", "off"):
         chemin = shutil.which("bwrap")
-        if chemin and moteur.bwrap_fonctionne(chemin, uid_base, uid_base) and traversable_par_tous(dossier):
+        if chemin and traversable_par_tous(dossier) and _bwrap_fonctionne(chemin, verrous, uid_base):
             bwrap = chemin
         elif choix in ("1", "oui", "true", "yes", "on"):
             avertissement = "bubblewrap demandé (WIKI_CPP_BWRAP=1) mais inutilisable ici. "
@@ -166,7 +231,7 @@ def _creer():
     bac = moteur.Bac(memoire_programme=settings.WIKI_CPP_MEMOIRE << 20, bwrap=bwrap, masques=masques)
     precompile = moteur.Precompile(pre) if settings.WIKI_CPP_PRECOMPILE else None
     s = Service(atelier=moteur.Atelier(compilateur, bac, precompile, secours), avertissement=avertissement.strip(),
-                dossier=dossier, uid_base=uid_base)
+                dossier=dossier, uid_base=uid_base, verrous=verrous)
     for i in range(max(1, settings.WIKI_CPP_SIMULTANES)):
         s.places.put(i)
     return s
@@ -407,6 +472,7 @@ class Execution:
         self.debut = time.monotonic()
         self.debut_date = timezone.now()
         self.place = None
+        self.verrou = None  # compte du bac à sable de la place, pris sur toute la machine
         self.interactif = True  # faux : le programme lit les saisies du corrigé ou de //@ entree
         self.termine = threading.Event()  # tout est fini, place rendue
         self.precedentes = []  # exécutions du compte arrêtées pour lancer celle-ci
@@ -558,6 +624,7 @@ def _rendre_place(s, ex):
     """Rend la place, seulement si plus rien ne tourne sous son compte : sinon un reste du
     programme (processus détaché) verrait l'espace du compte qui reprendrait la place."""
     place, ex.place = ex.place, None
+    verrou, ex.verrou = ex.verrou, None
     if place is None:
         return
     if s.uid_base is None:
@@ -566,6 +633,7 @@ def _rendre_place(s, ex):
     uid = s.uid_base + place
     if moteur.nettoyer_compte(uid):
         moteur.nettoyer_temporaires(uid)
+        rendre_compte(verrou)
         s.places.put(place)
         return
     log.error("Atelier C++ : des processus du compte %s survivent ; place %s mise de côté", uid, place)
@@ -575,6 +643,7 @@ def _rendre_place(s, ex):
             time.sleep(10)
             if moteur.nettoyer_compte(uid):
                 moteur.nettoyer_temporaires(uid)
+                rendre_compte(verrou)
                 s.places.put(place)
                 log.warning("Atelier C++ : place %s rendue", place)
                 return
@@ -653,9 +722,20 @@ def _deroulement(s, ex, user, vault):
             ex.erreur("Serveur occupé", "D'autres programmes tournent : réessaie dans un instant.")
             return
         try:
-            ex.place = s.places.get(timeout=0.5)
+            place = s.places.get(timeout=0.5)
         except queue.Empty:
             continue
+        if s.uid_base is not None:
+            try:
+                ex.verrou = prendre_compte(s.verrous, s.uid_base + place)
+            except OSError:
+                s.places.put(place)
+                raise
+            if ex.verrou is None:  # compte pris par un autre processus du wiki : une autre place
+                s.places.put(place)
+                ex.arret.wait(0.2)
+                continue
+        ex.place = place
 
     ex.etat = "compilation"
     uid = s.uid_base + ex.place if s.uid_base is not None else None

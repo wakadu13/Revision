@@ -3,10 +3,12 @@ exécution des cellules (wiki/atelier.py, wiki/atelier_moteur.py)."""
 
 import json
 import os
+import stat
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Permission
@@ -621,3 +623,69 @@ class ExecutionTests(TransactionTestCase):
         uid, lisible = self.texte(evenements, "stdout").split()
         self.assertGreaterEqual(int(uid), 61000)
         self.assertEqual(lisible, "0")
+
+    @unittest.skipUnless(os.geteuid() == 0, "le bac à sable par compte demande un serveur root")
+    def test_compte_pris_par_un_autre_processus(self):
+        # Un autre processus du wiki de la machine (second serveur, tests lancés à côté) a pris
+        # le premier compte : le programme tourne sous le suivant, sans le gêner.
+        s = atelier.service()
+        comptes = range(s.uid_base, s.uid_base + s.places.qsize())
+        pris = atelier.prendre_compte(s.verrous, comptes[0], attente=60)
+        self.assertIsNotNone(pris)
+        try:
+            evenements, _ = self.lancer('#include <iostream>\n#include <unistd.h>\n'
+                                        'int main() { std::cout << getuid() << "\\n"; }')
+            self.assertEqual(self.texte(evenements, "stdout"), f"{comptes[1]}\n")
+        finally:
+            atelier.rendre_compte(pris)
+        # Le compte est rendu à la fin du programme.
+        libre = atelier.prendre_compte(s.verrous, comptes[1], attente=10)
+        self.assertIsNotNone(libre)
+        atelier.rendre_compte(libre)
+        # Tous les comptes pris ailleurs : le programme attend, puis renonce.
+        pris = [atelier.prendre_compte(s.verrous, uid, attente=60) for uid in comptes]
+        try:
+            self.assertNotIn(None, pris)
+            with mock.patch.object(atelier, "ATTENTE_PLACE", 1):
+                evenements, _ = self.lancer("int main() {}")
+            self.assertEqual(evenements[-1]["titre"], "Serveur occupé")
+        finally:
+            for fd in pris:
+                atelier.rendre_compte(fd)
+
+
+class VerrousTests(unittest.TestCase):
+    """Verrous des comptes du bac à sable, communs aux processus du wiki de la machine."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dossier = Path(self.tmp.name)
+
+    def test_un_compte_a_la_fois(self):
+        fd = atelier.prendre_compte(self.dossier, 61000)
+        self.assertIsNotNone(fd)
+        # Un autre descripteur (comme un autre processus) ne peut pas le prendre.
+        debut = time.monotonic()
+        self.assertIsNone(atelier.prendre_compte(self.dossier, 61000, attente=0.3))
+        self.assertGreaterEqual(time.monotonic() - debut, 0.3)
+        self.assertIsNotNone(autre := atelier.prendre_compte(self.dossier, 61001))
+        atelier.rendre_compte(autre)
+        atelier.rendre_compte(fd)
+        fd = atelier.prendre_compte(self.dossier, 61000)
+        self.assertIsNotNone(fd)
+        atelier.rendre_compte(fd)
+        atelier.rendre_compte(None)
+
+    def test_dossier_sur(self):
+        # Un lien (ou un dossier d'un autre compte) n'est pas pris : dossier suivant.
+        cible = self.dossier / "cible"
+        cible.mkdir()
+        lien = self.dossier / "lien"
+        lien.symlink_to(cible)
+        suivant = self.dossier / "verrous"
+        with mock.patch.object(atelier, "VERROUS", (lien, suivant)):
+            self.assertEqual(atelier.dossier_verrous(), suivant)
+        self.assertEqual(stat.S_IMODE(suivant.stat().st_mode), 0o700)
+        with mock.patch.object(atelier, "VERROUS", (lien,)), self.assertRaises(OSError):
+            atelier.dossier_verrous()
